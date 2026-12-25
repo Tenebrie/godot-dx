@@ -33,7 +33,7 @@
 #ifdef TOOLS_ENABLED
 
 #include "core/error/error_list.h"
-#include "core/object/script_language.h"
+#include "core/object/editor_language.h"
 #include "core/string/ustring.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/vector.h"
@@ -44,13 +44,13 @@
 // declaration position for locals), so results do not depend on line numbers
 // staying in sync between editor buffers and disk.
 //
-// The editor reaches this through the `ScriptLanguage::find_symbol_references`
-// virtual (implemented on `GDScriptLanguage`), never by linking against this
+// The editor reaches this through the `EditorLanguage::find_symbol_references`
+// virtual (implemented on `GDScriptEditorLanguage`), never by linking against this
 // class directly: `libeditor` precedes the module archives on the link line,
 // so a direct editor -> module symbol reference would not resolve.
 class GDScriptRefactor {
 public:
-	using Occurrence = ScriptLanguage::SymbolReference;
+	using Occurrence = EditorLanguage::SymbolReference;
 
 	struct Result {
 		// Occurrences proven to resolve to the origin symbol's declaration(s).

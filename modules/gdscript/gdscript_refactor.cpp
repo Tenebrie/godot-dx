@@ -45,6 +45,7 @@
 #include "core/object/class_db.h"
 #include "core/object/script_language.h"
 #include "core/templates/hash_set.h"
+#include "editor/gdscript_editor_language.h"
 
 namespace {
 
@@ -475,7 +476,7 @@ struct FileCollector {
 		}
 		MemberMatch match;
 		if (p_subscript->base != nullptr) {
-			resolve_member_walk(p_subscript->base->get_datatype(), attr->name, match);
+			resolve_member_walk(p_subscript->base->type_constraint, attr->name, match);
 		}
 		emit_node(attr, match.key, match.kind, false, match.native_rooted);
 	}
@@ -533,7 +534,7 @@ struct FileCollector {
 		// Resolve the chain progressively from the enclosing scope.
 		MemberMatch chain_match;
 		bool resolved = false;
-		for (int i = 0; i < p_type->type_chain.size(); i++) {
+		for (uint32_t i = 0; i < p_type->type_chain.size(); i++) {
 			const IdentifierNode *id = p_type->type_chain[i];
 			if (id == nullptr) {
 				return;
@@ -563,7 +564,7 @@ struct FileCollector {
 			resolved = ok;
 			if (!resolved && i + 1 < p_type->type_chain.size()) {
 				// Later chain elements can't be resolved; emit them unverified.
-				for (int j = i + 1; j < p_type->type_chain.size(); j++) {
+				for (uint32_t j = i + 1; j < p_type->type_chain.size(); j++) {
 					if (p_type->type_chain[j] != nullptr && p_type->type_chain[j]->name == symbol_name) {
 						emit_node(p_type->type_chain[j], String(), ClassNode::Member::UNDEFINED, false);
 					}
@@ -852,7 +853,7 @@ struct FileCollector {
 			(*class_native_base)[p_class->fqcn] = native_base;
 		}
 
-		for (int i = 0; i < p_class->members.size(); i++) {
+		for (uint32_t i = 0; i < p_class->members.size(); i++) {
 			const ClassNode::Member &member = p_class->members[i];
 			switch (member.type) {
 				case ClassNode::Member::VARIABLE: {
@@ -1172,7 +1173,7 @@ Error GDScriptRefactor::resolve_symbol_at(const String &p_symbol, const String &
 	return ERR_CANT_RESOLVE;
 }
 
-Error GDScriptLanguage::find_symbol_references(const String &p_symbol, const String &p_origin_path, int p_origin_line, int p_origin_column, const HashMap<String, String> &p_buffer_overrides, SymbolReferencesResult &r_result) {
+Error GDScriptEditorLanguage::find_symbol_references(const String &p_symbol, const String &p_origin_path, int p_origin_line, int p_origin_column, const HashMap<String, String> &p_buffer_overrides, SymbolReferencesResult &r_result) {
 	GDScriptRefactor::Result result;
 	const Error err = GDScriptRefactor::find_references(p_symbol, p_origin_path, p_origin_line, p_origin_column, p_buffer_overrides, result);
 	if (err != OK) {
@@ -1184,7 +1185,7 @@ Error GDScriptLanguage::find_symbol_references(const String &p_symbol, const Str
 	return OK;
 }
 
-Error GDScriptLanguage::resolve_symbol_at(const String &p_symbol, const String &p_path, int p_line, int p_column, const String &p_content, bool &r_renamable) {
+Error GDScriptEditorLanguage::resolve_symbol_at(const String &p_symbol, const String &p_path, int p_line, int p_column, const String &p_content, bool &r_renamable) {
 	return GDScriptRefactor::resolve_symbol_at(p_symbol, p_path, p_line, p_column, p_content, r_renamable);
 }
 

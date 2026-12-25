@@ -46,7 +46,6 @@ private:
 	Callable event_callback;
 
 	DisplayServerEnums::WindowMode window_mode = DisplayServerEnums::WINDOW_MODE_WINDOWED;
-	Size2i window_size = Size2i(1920, 1080);
 	int window_set_size_count = 0;
 
 	String clipboard_text;
@@ -82,12 +81,8 @@ public:
 	virtual void clipboard_set_primary(const String &p_text) override { primary_clipboard_text = p_text; }
 	virtual String clipboard_get_primary() const override { return primary_clipboard_text; }
 
-	virtual Size2i window_get_size(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override {
-		return window_size;
-	}
-
 	virtual void window_set_size(const Size2i p_size, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {
-		window_size = p_size;
+		size = p_size;
 		window_set_size_count++;
 	}
 
@@ -113,6 +108,10 @@ public:
 
 	static void register_mock_driver() {
 		register_create_function("mock", create_func, get_rendering_drivers_func);
+	}
+
+	DisplayServerMock() {
+		size = Size2i(1920, 1080);
 	}
 };
 

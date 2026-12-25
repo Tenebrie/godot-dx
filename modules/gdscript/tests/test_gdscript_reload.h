@@ -66,7 +66,7 @@ TEST_SUITE("[Modules][GDScript]") {
 		Ref<GDScript> derived = GDScriptCache::get_full_script("res://reload_stale_base/derived.notest.gd", err);
 		REQUIRE(err == OK);
 		REQUIRE(derived.is_valid());
-		CHECK(derived->is_valid());
+		CHECK(derived->is_script_valid());
 
 		// The base gains an inner class together with a (temporary) analysis
 		// error, and is reloaded from disk — as happens when saving a
@@ -77,7 +77,7 @@ TEST_SUITE("[Modules][GDScript]") {
 		Ref<GDScript> base = GDScriptCache::get_full_script(base_res_path, err, String(), true);
 		REQUIRE(base.is_valid());
 		CHECK(err != OK);
-		CHECK_FALSE(base->is_valid());
+		CHECK_FALSE(base->is_script_valid());
 
 		// The error is fixed (the inner class stays), but the base script's own
 		// reload has not run yet.

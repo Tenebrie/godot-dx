@@ -32,6 +32,7 @@
 
 #ifdef TOOLS_ENABLED
 
+#include "../editor/gdscript_editor_language.h"
 #include "../gdscript.h"
 #include "gdscript_test_runner.h"
 
@@ -44,32 +45,30 @@
 
 namespace GDScriptTests {
 
-static String lookup_result_type_to_string(ScriptLanguage::LookupResultType p_type) {
+static String lookup_result_type_to_string(EditorLanguage::LookupResult::Type p_type) {
 	switch (p_type) {
-		case ScriptLanguage::LOOKUP_RESULT_SCRIPT_LOCATION:
+		case EditorLanguage::LookupResult::Type::SCRIPT_LOCATION:
 			return "SCRIPT_LOCATION";
-		case ScriptLanguage::LOOKUP_RESULT_CLASS:
+		case EditorLanguage::LookupResult::Type::CLASS:
 			return "CLASS";
-		case ScriptLanguage::LOOKUP_RESULT_CLASS_CONSTANT:
+		case EditorLanguage::LookupResult::Type::CLASS_CONSTANT:
 			return "CLASS_CONSTANT";
-		case ScriptLanguage::LOOKUP_RESULT_CLASS_PROPERTY:
+		case EditorLanguage::LookupResult::Type::CLASS_PROPERTY:
 			return "CLASS_PROPERTY";
-		case ScriptLanguage::LOOKUP_RESULT_CLASS_METHOD:
+		case EditorLanguage::LookupResult::Type::CLASS_METHOD:
 			return "CLASS_METHOD";
-		case ScriptLanguage::LOOKUP_RESULT_CLASS_SIGNAL:
+		case EditorLanguage::LookupResult::Type::CLASS_SIGNAL:
 			return "CLASS_SIGNAL";
-		case ScriptLanguage::LOOKUP_RESULT_CLASS_ENUM:
+		case EditorLanguage::LookupResult::Type::CLASS_ENUM:
 			return "CLASS_ENUM";
-		case ScriptLanguage::LOOKUP_RESULT_CLASS_TBD_GLOBALSCOPE:
+		case EditorLanguage::LookupResult::Type::CLASS_TBD_GLOBALSCOPE:
 			return "CLASS_TBD_GLOBALSCOPE";
-		case ScriptLanguage::LOOKUP_RESULT_CLASS_ANNOTATION:
+		case EditorLanguage::LookupResult::Type::CLASS_ANNOTATION:
 			return "CLASS_ANNOTATION";
-		case ScriptLanguage::LOOKUP_RESULT_LOCAL_CONSTANT:
+		case EditorLanguage::LookupResult::Type::LOCAL_CONSTANT:
 			return "LOCAL_CONSTANT";
-		case ScriptLanguage::LOOKUP_RESULT_LOCAL_VARIABLE:
+		case EditorLanguage::LookupResult::Type::LOCAL_VARIABLE:
 			return "LOCAL_VARIABLE";
-		case ScriptLanguage::LOOKUP_RESULT_MAX:
-			break;
 	}
 	return "UNKNOWN";
 }
@@ -130,9 +129,9 @@ static void test_lookup_directory(const String &p_dir) {
 				}
 			}
 
-			ScriptLanguage::LookupResult result;
+			EditorLanguage::LookupResult result;
 			const String res_path = ProjectSettings::get_singleton()->localize_path(sanitized_disk_path);
-			const Error lookup_err = GDScriptLanguage::get_singleton()->lookup_code(code, symbol, res_path, nullptr, result);
+			const Error lookup_err = GDScriptEditorLanguage::get_singleton()->lookup_code(code, symbol, res_path, nullptr, result);
 
 			DirAccess::remove_absolute(sanitized_disk_path);
 

@@ -42,8 +42,11 @@
 #include "core/object/class_db.h"
 #include "core/object/script_language.h"
 #include "core/templates/hash_map.h"
+#include "core/variant/container_type_validate.h"
 #include "scene/main/asset.h"
 #include "scene/main/node.h"
+
+#include "modules/gdscript/gdscript_parser.h"
 
 #if defined(TOOLS_ENABLED) && !defined(DISABLE_DEPRECATED)
 #define SUGGEST_GODOT4_RENAMES
@@ -96,18 +99,18 @@ static GDScriptParser::DataType make_callable_type(const MethodInfo &p_info, con
 
 	if (p_function != nullptr && p_function->return_type != nullptr && !p_function->is_vararg()) {
 		bool has_full_signature = true;
-		for (int i = 0; has_full_signature && i < p_function->parameters.size(); i++) {
+		for (uint32_t i = 0; has_full_signature && i < p_function->parameters.size(); i++) {
 			if (p_function->parameters[i]->datatype_specifier == nullptr) {
 				has_full_signature = false;
 			}
 		}
 		if (has_full_signature) {
-			for (int i = 0; i < p_function->parameters.size(); i++) {
-				GDScriptParser::DataType arg_type = p_function->parameters[i]->get_datatype();
+			for (uint32_t i = 0; i < p_function->parameters.size(); i++) {
+				GDScriptParser::DataType arg_type = p_function->parameters[i]->type_constraint;
 				arg_type.is_constant = false;
 				type.callable_arg_types.push_back(arg_type);
 			}
-			GDScriptParser::DataType return_type = p_function->get_datatype();
+			GDScriptParser::DataType return_type = p_function->return_type_constraint;
 			return_type.is_constant = false;
 			return_type.is_coroutine = p_function->is_coroutine;
 			type.callable_return_type.push_back(return_type);
@@ -277,18 +280,17 @@ static GDScriptParser::DataType make_builtin_meta_type(Variant::Type p_type) {
 
 bool GDScriptAnalyzer::has_member_name_conflict_in_script_class(const StringName &p_member_name, const GDScriptParser::ClassNode *p_class, const GDScriptParser::Node *p_member) {
 	if (p_class->members_indices.has(p_member_name)) {
-		int index = p_class->members_indices[p_member_name];
-		const GDScriptParser::ClassNode::Member *member = &p_class->members[index];
+		const GDScriptParser::ClassNode::Member &member = p_class->get_member(p_member_name);
 
-		if (member->type == GDScriptParser::ClassNode::Member::VARIABLE ||
-				member->type == GDScriptParser::ClassNode::Member::CONSTANT ||
-				member->type == GDScriptParser::ClassNode::Member::ENUM ||
-				member->type == GDScriptParser::ClassNode::Member::ENUM_VALUE ||
-				member->type == GDScriptParser::ClassNode::Member::CLASS ||
-				member->type == GDScriptParser::ClassNode::Member::SIGNAL) {
+		if (member.type == GDScriptParser::ClassNode::Member::VARIABLE ||
+				member.type == GDScriptParser::ClassNode::Member::CONSTANT ||
+				member.type == GDScriptParser::ClassNode::Member::ENUM ||
+				member.type == GDScriptParser::ClassNode::Member::ENUM_VALUE ||
+				member.type == GDScriptParser::ClassNode::Member::CLASS ||
+				member.type == GDScriptParser::ClassNode::Member::SIGNAL) {
 			return true;
 		}
-		if (p_member->type != GDScriptParser::Node::FUNCTION && member->type == GDScriptParser::ClassNode::Member::FUNCTION) {
+		if (p_member->type != GDScriptParser::Node::FUNCTION && member.type == GDScriptParser::ClassNode::Member::FUNCTION) {
 			return true;
 		}
 	}
@@ -400,7 +402,7 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 	});
 
 	if (p_class->base_type.is_resolving()) {
-		push_error(vformat(R"(Could not resolve class "%s": Cyclic reference.)", type_from_metatype(p_class->get_datatype()).to_string()), p_source);
+		push_error(vformat(R"(Could not resolve class "%s": Cyclic reference.)", type_from_metatype(p_class->self_type).to_string()), p_source);
 		return ERR_PARSE_ERROR;
 	}
 
@@ -417,7 +419,7 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 
 		Error err = parser_ref->raise_status(GDScriptParserRef::PARSED);
 		if (err) {
-			push_error(vformat(R"(Could not parse script "%s": %s.)", p_class->get_datatype().script_path, error_names[err]), p_source);
+			push_error(vformat(R"(Could not parse script "%s": %s.)", p_class->self_type.script_path, error_names[err]), p_source);
 			return ERR_PARSE_ERROR;
 		}
 
@@ -463,7 +465,7 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 	class_type.class_type = p_class;
 	class_type.script_path = parser->script_path;
 	class_type.builtin_type = Variant::OBJECT;
-	p_class->set_datatype(class_type);
+	p_class->self_type = class_type;
 
 	GDScriptParser::DataType result;
 	if (!p_class->extends_used) {
@@ -482,6 +484,10 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 			if (p_class->extends_path.is_relative_path()) {
 				p_class->extends_path = class_type.script_path.get_base_dir().path_join(p_class->extends_path).simplify_path();
 			}
+			if (!p_class->extends_path.has_extension(GDScriptLanguage::get_singleton()->get_extension())) {
+				push_error(vformat(R"("%s" is not a GDScript.)", p_class->extends_path), p_class, p_class->extends_end_line, p_class->extends_start_column, p_class->extends_end_line, p_class->extends_end_column);
+				return ERR_PARSE_ERROR;
+			}
 			Ref<GDScriptParserRef> ext_parser = parser->get_depended_parser_for(p_class->extends_path);
 			if (ext_parser.is_null()) {
 				push_error(vformat(R"(Could not resolve super class path "%s".)", p_class->extends_path), p_class);
@@ -496,11 +502,11 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 
 #ifdef DEBUG_ENABLED
 			if (!parser->_is_tool && ext_parser->get_parser()->_is_tool) {
-				parser->push_warning(p_class, GDScriptWarning::MISSING_TOOL);
+				parser->push_warning(p_class->extends_start_line, p_class->extends_start_column, p_class->extends_end_line, p_class->extends_end_column, GDScriptWarning::MISSING_TOOL);
 			}
 #endif // DEBUG_ENABLED
 
-			base = ext_parser->get_parser()->head->get_datatype();
+			base = ext_parser->get_parser()->head->self_type;
 		} else {
 			if (p_class->extends.is_empty()) {
 				push_error("Could not resolve an empty super class path.", p_class);
@@ -511,11 +517,11 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 			base.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
 
 			if (ScriptServer::is_global_class(name)) {
-				String base_path = ScriptServer::get_global_class_path(name);
+				const String base_path = ScriptServer::get_global_class_path(name);
 
 				if (GDScript::is_canonically_equal_paths(base_path, parser->script_path)) {
-					base = parser->head->get_datatype();
-				} else {
+					base = parser->head->self_type;
+				} else if (base_path.has_extension(GDScriptLanguage::get_singleton()->get_extension())) {
 					Ref<GDScriptParserRef> base_parser = parser->get_depended_parser_for(base_path);
 					if (base_parser.is_null()) {
 						push_error(vformat(R"(Could not resolve super class "%s".)", name), id);
@@ -530,11 +536,14 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 
 #ifdef DEBUG_ENABLED
 					if (!parser->_is_tool && base_parser->get_parser()->_is_tool) {
-						parser->push_warning(p_class, GDScriptWarning::MISSING_TOOL);
+						parser->push_warning(p_class->extends_start_line, p_class->extends_start_column, p_class->extends_end_line, p_class->extends_end_column, GDScriptWarning::MISSING_TOOL);
 					}
 #endif // DEBUG_ENABLED
 
-					base = base_parser->get_parser()->head->get_datatype();
+					base = base_parser->get_parser()->head->self_type;
+				} else {
+					push_error(vformat(R"(Global class %s is not a GDScript.)", name), id);
+					return ERR_PARSE_ERROR;
 				}
 			} else if (ProjectSettings::get_singleton()->has_autoload(name) && ProjectSettings::get_singleton()->get_autoload(name).is_singleton) {
 				const ProjectSettings::AutoloadInfo &info = ProjectSettings::get_singleton()->get_autoload(name);
@@ -557,11 +566,11 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 
 #ifdef DEBUG_ENABLED
 				if (!parser->_is_tool && info_parser->get_parser()->_is_tool) {
-					parser->push_warning(p_class, GDScriptWarning::MISSING_TOOL);
+					parser->push_warning(p_class->extends_start_line, p_class->extends_start_column, p_class->extends_end_line, p_class->extends_end_column, GDScriptWarning::MISSING_TOOL);
 				}
 #endif // DEBUG_ENABLED
 
-				base = info_parser->get_parser()->head->get_datatype();
+				base = info_parser->get_parser()->head->self_type;
 			} else if (class_exists(name)) {
 				if (Engine::get_singleton()->has_singleton(name)) {
 					push_error(vformat(R"(Cannot inherit native class "%s" because it is an engine singleton.)", name), id);
@@ -575,15 +584,14 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 				bool found = false;
 				List<GDScriptParser::ClassNode *> script_classes;
 				get_class_node_current_scope_classes(p_class, &script_classes, id);
+				// Classes can't inherit from their own members or themselves.
+				script_classes.erase(p_class);
 				for (GDScriptParser::ClassNode *look_class : script_classes) {
 					if (look_class->identifier && look_class->identifier->name == name) {
-						if (!look_class->get_datatype().is_set()) {
-							Error err = resolve_class_inheritance(look_class, id);
-							if (err) {
-								return err;
-							}
+						if (!look_class->self_type.is_set()) {
+							RETURN_IF_ERROR(resolve_class_inheritance(look_class, id));
 						}
-						base = look_class->get_datatype();
+						base = look_class->self_type;
 						found = true;
 						break;
 					}
@@ -596,7 +604,11 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 							case GDScriptParser::ClassNode::Member::CLASS:
 								break; // OK.
 							case GDScriptParser::ClassNode::Member::CONSTANT:
-								if (member_datatype.kind != GDScriptParser::DataType::SCRIPT && member_datatype.kind != GDScriptParser::DataType::CLASS) {
+								if (member_datatype.kind == GDScriptParser::DataType::SCRIPT) {
+									push_error(vformat(R"(%s is not a GDScript.)", name), id);
+									return ERR_PARSE_ERROR;
+								}
+								if (member_datatype.kind != GDScriptParser::DataType::CLASS) {
 									push_error(vformat(R"(Constant "%s" is not a preloaded script or class.)", name), id);
 									return ERR_PARSE_ERROR;
 								}
@@ -604,6 +616,15 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 							default:
 								push_error(vformat(R"(Cannot use %s "%s" in extends chain.)", member.get_type_name(), name), id);
 								return ERR_PARSE_ERROR;
+						}
+
+						if (member_datatype.class_type == p_class) {
+							if (p_class->extends.size() == 1) {
+								push_error("Cyclic inheritance.", id);
+							} else {
+								push_error("Classes can not inherit from their own members.", id);
+							}
+							return ERR_PARSE_ERROR;
 						}
 
 						base = member_datatype;
@@ -628,13 +649,24 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 			}
 
 			reduce_identifier_from_base(id, &base);
-			GDScriptParser::DataType id_type = id->get_datatype();
+			GDScriptParser::DataType id_type = id->type_constraint;
 
 			if (!id_type.is_set()) {
 				push_error(vformat(R"(Could not find nested type "%s".)", id->name), id);
 				return ERR_PARSE_ERROR;
-			} else if (id_type.kind != GDScriptParser::DataType::SCRIPT && id_type.kind != GDScriptParser::DataType::CLASS) {
-				push_error(vformat(R"(Identifier "%s" is not a preloaded script or class.)", id->name), id);
+			} else if (id_type.kind != GDScriptParser::DataType::CLASS) {
+				if (id_type.kind == GDScriptParser::DataType::SCRIPT) {
+					push_error(vformat(R"(%s is not a GDScript.)", id->name), id);
+				} else {
+					push_error(vformat(R"(Identifier "%s" is not a preloaded script or class.)", id->name), id);
+				}
+				return ERR_PARSE_ERROR;
+			} else if (id_type.class_type == p_class) {
+				if (index == p_class->extends.size() - 1) {
+					push_error("Cyclic inheritance.", id);
+				} else {
+					push_error("Classes can not inherit from their own members.", id);
+				}
 				return ERR_PARSE_ERROR;
 			}
 
@@ -662,7 +694,7 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 
 	p_class->base_type = result;
 	class_type.native_type = result.native_type;
-	p_class->set_datatype(class_type);
+	p_class->self_type = class_type;
 
 	// Apply annotations.
 	for (GDScriptParser::AnnotationNode *&E : p_class->annotations) {
@@ -676,15 +708,13 @@ Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_c
 }
 
 Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_class, bool p_recursive) {
-	Error err = resolve_class_inheritance(p_class);
-	if (err) {
-		return err;
-	}
+	RETURN_IF_ERROR(resolve_class_inheritance(p_class));
 
+	Error err = OK;
 	if (p_recursive) {
-		for (int i = 0; i < p_class->members.size(); i++) {
-			if (p_class->members[i].type == GDScriptParser::ClassNode::Member::CLASS) {
-				const Error inner_err = resolve_class_inheritance(p_class->members[i].m_class, true);
+		for (const GDScriptParser::ClassNode::Member &member : p_class->members) {
+			if (member.type == GDScriptParser::ClassNode::Member::CLASS) {
+				const Error inner_err = resolve_class_inheritance(member.m_class, true);
 				if (inner_err != OK && err == OK) {
 					err = inner_err;
 				}
@@ -704,18 +734,18 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 		return bad_type;
 	}
 
-	if (p_type->get_datatype().is_resolving()) {
+	if (p_type->resolved_type.is_resolving()) {
 		push_error(R"(Could not resolve datatype: Cyclic reference.)", p_type);
 		return bad_type;
 	}
 
-	if (!p_type->get_datatype().has_no_type()) {
-		return p_type->get_datatype();
+	if (!p_type->resolved_type.has_no_type()) {
+		return p_type->resolved_type;
 	}
 
 	GDScriptParser::DataType resolving_datatype;
 	resolving_datatype.kind = GDScriptParser::DataType::RESOLVING;
-	p_type->set_datatype(resolving_datatype);
+	p_type->resolved_type = resolving_datatype;
 
 	GDScriptParser::DataType result;
 	result.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
@@ -728,7 +758,7 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 		// but the direct DataTypes are the source of truth to avoid the lossy
 		// DataType↔PropertyInfo round-trip that collapses CLASS/SCRIPT distinctions.
 		MethodInfo mi;
-		for (int i = 0; i < p_type->container_types.size(); i++) {
+		for (uint32_t i = 0; i < p_type->container_types.size(); i++) {
 			GDScriptParser::DataType param_type = type_from_metatype(resolve_datatype(p_type->container_types[i]));
 			param_type.is_constant = false;
 			result.callable_arg_types.push_back(param_type);
@@ -744,7 +774,7 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 		result.builtin_type = Variant::CALLABLE;
 		result.method_info = mi;
 		result.is_typed_callable = true;
-		p_type->set_datatype(result);
+		p_type->resolved_type = result;
 		return result;
 	}
 
@@ -752,7 +782,7 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 		// void.
 		result.kind = GDScriptParser::DataType::BUILTIN;
 		result.builtin_type = Variant::NIL;
-		p_type->set_datatype(result);
+		p_type->resolved_type = result;
 		return result;
 	}
 
@@ -779,7 +809,7 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 						push_error(vformat(R"(Could not parse script from "%s".)", gdscript->get_script_path()), first_id);
 						return bad_type;
 					}
-					result = ref->get_parser()->head->get_datatype();
+					result = ref->get_parser()->head->self_type;
 				} else {
 					result = make_script_meta_type(local.constant->initializer->reduced_value);
 				}
@@ -869,17 +899,16 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 			}
 		} else if (ScriptServer::is_global_class(first)) {
 			if (GDScript::is_canonically_equal_paths(parser->script_path, ScriptServer::get_global_class_path(first))) {
-				result = parser->head->get_datatype();
+				result = parser->head->self_type;
 			} else {
-				String path = ScriptServer::get_global_class_path(first);
-				String ext = path.get_extension();
-				if (ext == GDScriptLanguage::get_singleton()->get_extension()) {
+				const String path = ScriptServer::get_global_class_path(first);
+				if (path.has_extension(GDScriptLanguage::get_singleton()->get_extension())) {
 					Ref<GDScriptParserRef> ref = parser->get_depended_parser_for(path);
 					if (ref.is_null() || ref->raise_status(GDScriptParserRef::INHERITANCE_SOLVED) != OK) {
 						push_error(vformat(R"(Could not parse global class "%s" from "%s".)", first, ScriptServer::get_global_class_path(first)), p_type);
 						return bad_type;
 					}
-					result = ref->get_parser()->head->get_datatype();
+					result = ref->get_parser()->head->self_type;
 				} else {
 					result = make_script_meta_type(ResourceLoader::load(path, "Script"));
 				}
@@ -914,7 +943,7 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 				push_error(vformat(R"(Could not parse singleton "%s" from "%s".)", first, script_path), p_type);
 				return bad_type;
 			}
-			result = ref->get_parser()->head->get_datatype();
+			result = ref->get_parser()->head->self_type;
 		} else if (ClassDB::has_enum(parser->current_class->base_type.native_type, first)) {
 			// Native enum in current class.
 			result = make_native_enum_type(first, parser->current_class->base_type.native_type);
@@ -935,7 +964,7 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 				}
 
 				if (script_class->identifier && script_class->identifier->name == first) {
-					result = script_class->get_datatype();
+					result = script_class->self_type;
 					break;
 				}
 				if (script_class->members_indices.has(first)) {
@@ -964,7 +993,7 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 										push_error(vformat(R"(Could not parse script from "%s".)", gdscript->get_script_path()), p_type);
 										return bad_type;
 									}
-									result = ref->get_parser()->head->get_datatype();
+									result = ref->get_parser()->head->self_type;
 								} else {
 									result = make_script_meta_type(member.constant->initializer->reduced_value);
 								}
@@ -973,7 +1002,7 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 							}
 							[[fallthrough]];
 						default:
-							push_error(vformat(R"("%s" is a %s but does not contain a type.)", first, member.get_type_name()), p_type);
+							push_error(vformat(R"("%s" is a %s, so it can't be used as a type.)", first, member.get_type_name()), p_type);
 							return bad_type;
 					}
 				}
@@ -988,14 +1017,14 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 
 	if (p_type->type_chain.size() > 1) {
 		if (result.kind == GDScriptParser::DataType::CLASS) {
-			for (int i = 1; i < p_type->type_chain.size(); i++) {
+			for (uint32_t i = 1; i < p_type->type_chain.size(); i++) {
 				GDScriptParser::DataType base = result;
 				reduce_identifier_from_base(p_type->type_chain[i], &base);
-				result = p_type->type_chain[i]->get_datatype();
+				result = p_type->type_chain[i]->type_constraint;
 				if (!result.is_set()) {
 					push_error(vformat(R"(Could not find type "%s" under base "%s".)", p_type->type_chain[i]->name, base.to_string()), p_type->type_chain[1]);
 					return bad_type;
-				} else if (!result.is_meta_type) {
+				} else if (!result.is_meta_type || !result.is_constant) {
 					push_error(vformat(R"(Member "%s" under base "%s" is not a valid type.)", p_type->type_chain[i]->name, base.to_string()), p_type->type_chain[1]);
 					return bad_type;
 				}
@@ -1041,7 +1070,7 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 		}
 	}
 
-	p_type->set_datatype(result);
+	p_type->resolved_type = result;
 	return result;
 }
 
@@ -1050,10 +1079,10 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 	resolve_class_member(p_class, p_class->members_indices[p_name], p_source);
 }
 
-void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, int p_index, const GDScriptParser::Node *p_source) {
-	ERR_FAIL_INDEX(p_index, p_class->members.size());
+void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, uint32_t p_index, const GDScriptParser::Node *p_source) {
+	ERR_FAIL_UNSIGNED_INDEX(p_index, p_class->members.size());
 
-	GDScriptParser::ClassNode::Member &member = p_class->members.write[p_index];
+	GDScriptParser::ClassNode::Member &member = p_class->members[p_index];
 	if (p_source == nullptr && parser->has_class(p_class)) {
 		p_source = member.get_source_node();
 	}
@@ -1064,8 +1093,8 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 		// A function's parameter types are not part of its member datatype, but a caller in
 		// another parser tree still has to resolve them (e.g. to type a lambda passed here).
 		if (member.type == GDScriptParser::ClassNode::Member::FUNCTION && member.function != nullptr) {
-			for (int i = 0; i < member.function->parameters.size(); i++) {
-				ensure_cached_external_parsers_for_type(member.function->parameters[i]->get_datatype(), p_class, "Trying to resolve datatype of class member", p_source);
+			for (uint32_t i = 0; i < member.function->parameters.size(); i++) {
+				ensure_cached_external_parsers_for_type(member.function->parameters[i]->type_constraint, p_class, "Trying to resolve datatype of class member", p_source);
 			}
 		}
 	});
@@ -1095,7 +1124,7 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 
 		Error err = parser_ref->raise_status(GDScriptParserRef::PARSED);
 		if (err) {
-			push_error(vformat(R"(Could not parse script "%s": %s (While resolving external class member "%s").)", p_class->get_datatype().script_path, error_names[err], member.get_name()), p_source);
+			push_error(vformat(R"(Could not parse script "%s": %s (While resolving external class member "%s").)", p_class->self_type.script_path, error_names[err], member.get_name()), p_source);
 			return;
 		}
 
@@ -1138,7 +1167,7 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 
 				check_class_member_name_conflict(p_class, member.variable->identifier->name, member.variable);
 
-				member.variable->set_datatype(resolving_datatype);
+				member.variable->type_constraint = resolving_datatype;
 				resolve_variable(member.variable, false);
 				resolve_pending_lambda_bodies();
 
@@ -1197,7 +1226,7 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 			} break;
 			case GDScriptParser::ClassNode::Member::CONSTANT: {
 				check_class_member_name_conflict(p_class, member.constant->identifier->name, member.constant);
-				member.constant->set_datatype(resolving_datatype);
+				member.constant->type_constraint = resolving_datatype;
 				resolve_constant(member.constant, false);
 
 				// Apply annotations.
@@ -1209,16 +1238,15 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 			case GDScriptParser::ClassNode::Member::SIGNAL: {
 				check_class_member_name_conflict(p_class, member.signal->identifier->name, member.signal);
 
-				member.signal->set_datatype(resolving_datatype);
+				member.signal->signal_type = resolving_datatype;
 
 				// This is the _only_ way to declare a signal. Therefore, we can generate its
 				// MethodInfo inline so it's a tiny bit more efficient.
 				MethodInfo mi = MethodInfo(member.signal->identifier->name);
 
-				for (int j = 0; j < member.signal->parameters.size(); j++) {
-					GDScriptParser::ParameterNode *param = member.signal->parameters[j];
+				for (GDScriptParser::ParameterNode *param : member.signal->parameters) {
 					GDScriptParser::DataType param_type = type_from_metatype(resolve_datatype(param->datatype_specifier));
-					param->set_datatype(param_type);
+					param->type_constraint = param_type;
 #ifdef DEBUG_ENABLED
 					if (param->datatype_specifier == nullptr) {
 						parser->push_warning(param, GDScriptWarning::UNTYPED_DECLARATION, "Parameter", param->identifier->name);
@@ -1227,7 +1255,7 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 					mi.arguments.push_back(param_type.to_property_info(param->identifier->name));
 					// Signals do not support parameter default values.
 				}
-				member.signal->set_datatype(make_signal_type(mi));
+				member.signal->signal_type = make_signal_type(mi);
 				member.signal->method_info = mi;
 
 				// Apply annotations.
@@ -1239,16 +1267,14 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 			case GDScriptParser::ClassNode::Member::ENUM: {
 				check_class_member_name_conflict(p_class, member.m_enum->identifier->name, member.m_enum);
 
-				member.m_enum->set_datatype(resolving_datatype);
+				member.m_enum->enum_type = resolving_datatype;
 				GDScriptParser::DataType enum_type = make_class_enum_type(member.m_enum->identifier->name, p_class, parser->script_path, true);
 
 				const GDScriptParser::EnumNode *prev_enum = current_enum;
 				current_enum = member.m_enum;
 
 				Dictionary dictionary;
-				for (int j = 0; j < member.m_enum->values.size(); j++) {
-					GDScriptParser::EnumNode::Value &element = member.m_enum->values.write[j];
-
+				for (GDScriptParser::EnumNode::Value &element : member.m_enum->values) {
 					if (element.custom_value) {
 						reduce_expression(element.custom_value);
 						if (!element.custom_value->is_constant) {
@@ -1282,7 +1308,7 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 				current_enum = prev_enum;
 
 				dictionary.make_read_only();
-				member.m_enum->set_datatype(enum_type);
+				member.m_enum->enum_type = enum_type;
 				member.m_enum->dictionary = dictionary;
 
 				// Apply annotations.
@@ -1299,7 +1325,7 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 				resolve_function_signature(member.function, p_source);
 				break;
 			case GDScriptParser::ClassNode::Member::ENUM_VALUE: {
-				member.enum_value.identifier->set_datatype(resolving_datatype);
+				member.enum_value.identifier->type_constraint = resolving_datatype;
 
 				if (member.enum_value.custom_value) {
 					check_class_member_name_conflict(p_class, member.enum_value.identifier->name, member.enum_value.custom_value);
@@ -1331,9 +1357,9 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 				}
 
 				// Also update the original references.
-				member.enum_value.parent_enum->values.set(member.enum_value.index, member.enum_value);
+				member.enum_value.parent_enum->values[member.enum_value.index] = member.enum_value;
 
-				member.enum_value.identifier->set_datatype(make_class_enum_type(UNNAMED_ENUM, p_class, parser->script_path, false));
+				member.enum_value.identifier->type_constraint = make_class_enum_type(UNNAMED_ENUM, p_class, parser->script_path, false);
 			} break;
 			case GDScriptParser::ClassNode::Member::CLASS:
 				check_class_member_name_conflict(p_class, member.m_class->identifier->name, member.m_class);
@@ -1374,7 +1400,7 @@ void GDScriptAnalyzer::resolve_class_interface(GDScriptParser::ClassNode *p_clas
 
 			Error err = parser_ref->raise_status(GDScriptParserRef::PARSED);
 			if (err) {
-				push_error(vformat(R"(Could not parse script "%s": %s.)", p_class->get_datatype().script_path, error_names[err]), p_source);
+				push_error(vformat(R"(Could not parse script "%s": %s.)", p_class->self_type.script_path, error_names[err]), p_source);
 				return;
 			}
 
@@ -1403,7 +1429,7 @@ void GDScriptAnalyzer::resolve_class_interface(GDScriptParser::ClassNode *p_clas
 			resolve_class_interface(base_class, p_class);
 		}
 
-		for (int i = 0; i < p_class->members.size(); i++) {
+		for (uint32_t i = 0; i < p_class->members.size(); i++) {
 			resolve_class_member(p_class, i);
 
 #ifdef DEBUG_ENABLED
@@ -1435,8 +1461,7 @@ void GDScriptAnalyzer::resolve_class_interface(GDScriptParser::ClassNode *p_clas
 	resolve_class_interface(p_class);
 
 	if (p_recursive) {
-		for (int i = 0; i < p_class->members.size(); i++) {
-			GDScriptParser::ClassNode::Member member = p_class->members[i];
+		for (const GDScriptParser::ClassNode::Member &member : p_class->members) {
 			if (member.type == GDScriptParser::ClassNode::Member::CLASS) {
 				resolve_class_interface(member.m_class, true);
 			}
@@ -1463,7 +1488,7 @@ void GDScriptAnalyzer::resolve_class_body(GDScriptParser::ClassNode *p_class, co
 
 		Error err = parser_ref->raise_status(GDScriptParserRef::PARSED);
 		if (err) {
-			push_error(vformat(R"(Could not parse script "%s": %s.)", p_class->get_datatype().script_path, error_names[err]), p_source);
+			push_error(vformat(R"(Could not parse script "%s": %s.)", p_class->self_type.script_path, error_names[err]), p_source);
 			return;
 		}
 
@@ -1494,8 +1519,7 @@ void GDScriptAnalyzer::resolve_class_body(GDScriptParser::ClassNode *p_class, co
 	}
 
 	// Do functions, properties, and groups now.
-	for (int i = 0; i < p_class->members.size(); i++) {
-		GDScriptParser::ClassNode::Member member = p_class->members[i];
+	for (const GDScriptParser::ClassNode::Member &member : p_class->members) {
 		if (member.type == GDScriptParser::ClassNode::Member::FUNCTION) {
 			// Apply annotations.
 			for (GDScriptParser::AnnotationNode *&E : member.function->annotations) {
@@ -1507,14 +1531,14 @@ void GDScriptAnalyzer::resolve_class_body(GDScriptParser::ClassNode *p_class, co
 			if (member.variable->property == GDScriptParser::VariableNode::PROP_INLINE) {
 				if (member.variable->getter != nullptr) {
 					member.variable->getter->return_type = member.variable->datatype_specifier;
-					member.variable->getter->set_datatype(member.get_datatype());
+					member.variable->getter->return_type_constraint = member.get_datatype();
 
 					resolve_function_body(member.variable->getter);
 				}
 				if (member.variable->setter != nullptr) {
 					ERR_CONTINUE(member.variable->setter->parameters.is_empty());
 					member.variable->setter->parameters[0]->datatype_specifier = member.variable->datatype_specifier;
-					member.variable->setter->parameters[0]->set_datatype(member.get_datatype());
+					member.variable->setter->parameters[0]->type_constraint = member.get_datatype();
 
 					resolve_function_body(member.variable->setter);
 				}
@@ -1527,8 +1551,7 @@ void GDScriptAnalyzer::resolve_class_body(GDScriptParser::ClassNode *p_class, co
 	}
 
 	// Check unused variables and datatypes of property getters and setters.
-	for (int i = 0; i < p_class->members.size(); i++) {
-		GDScriptParser::ClassNode::Member member = p_class->members[i];
+	for (const GDScriptParser::ClassNode::Member &member : p_class->members) {
 		if (member.type == GDScriptParser::ClassNode::Member::VARIABLE) {
 #ifdef DEBUG_ENABLED
 			if (member.variable->usages == 0 && String(member.variable->identifier->name).begins_with("_")) {
@@ -1551,21 +1574,22 @@ void GDScriptAnalyzer::resolve_class_body(GDScriptParser::ClassNode *p_class, co
 					if (getter_function == nullptr) {
 						push_error(vformat(R"(Getter "%s" not found.)", member.variable->getter_pointer->name), member.variable);
 					} else {
-						GDScriptParser::DataType return_datatype = getter_function->datatype;
+						GDScriptParser::DataType return_datatype = getter_function->return_type_constraint;
 						if (getter_function->return_type != nullptr) {
-							return_datatype = getter_function->return_type->datatype;
+							return_datatype = getter_function->return_type->resolved_type;
 							return_datatype.is_meta_type = false;
 						}
+						return_datatype = return_datatype.as_hard_type();
 
 						if (getter_function->parameters.size() != 0 || return_datatype.has_no_type()) {
 							push_error(vformat(R"(Function "%s" cannot be used as getter because of its signature.)", getter_function->identifier->name), member.variable);
-						} else if (!is_type_compatible(member.variable->datatype, return_datatype, true)) {
-							push_error(vformat(R"(Function with return type "%s" cannot be used as getter for a property of type "%s".)", return_datatype.to_string(), member.variable->datatype.to_string()), member.variable);
+						} else if (!is_type_compatible(member.variable->type_constraint, return_datatype, true)) {
+							push_error(vformat(R"(Function with return type "%s" cannot be used as getter for a property of type "%s".)", return_datatype.to_string(), member.variable->type_constraint.to_string()), member.variable);
 
 						} else {
 							has_valid_getter = true;
 #ifdef DEBUG_ENABLED
-							if (member.variable->datatype.builtin_type == Variant::INT && return_datatype.builtin_type == Variant::FLOAT) {
+							if (member.variable->type_constraint.builtin_type == Variant::INT && return_datatype.builtin_type == Variant::FLOAT) {
 								parser->push_warning(member.variable, GDScriptWarning::NARROWING_CONVERSION);
 							}
 #endif // DEBUG_ENABLED
@@ -1584,23 +1608,23 @@ void GDScriptAnalyzer::resolve_class_body(GDScriptParser::ClassNode *p_class, co
 					} else if (setter_function->parameters.size() != 1) {
 						push_error(vformat(R"(Function "%s" cannot be used as setter because of its signature.)", setter_function->identifier->name), member.variable);
 
-					} else if (!is_type_compatible(member.variable->datatype, setter_function->parameters[0]->datatype, true)) {
-						push_error(vformat(R"(Function with argument type "%s" cannot be used as setter for a property of type "%s".)", setter_function->parameters[0]->datatype.to_string(), member.variable->datatype.to_string()), member.variable);
+					} else if (!is_type_compatible(member.variable->type_constraint, setter_function->parameters[0]->type_constraint, true)) {
+						push_error(vformat(R"(Function with argument type "%s" cannot be used as setter for a property of type "%s".)", setter_function->parameters[0]->type_constraint.to_string(), member.variable->type_constraint.to_string()), member.variable);
 
 					} else {
 						has_valid_setter = true;
 
 #ifdef DEBUG_ENABLED
-						if (member.variable->datatype.builtin_type == Variant::FLOAT && setter_function->parameters[0]->datatype.builtin_type == Variant::INT) {
+						if (member.variable->type_constraint.builtin_type == Variant::FLOAT && setter_function->parameters[0]->type_constraint.builtin_type == Variant::INT) {
 							parser->push_warning(member.variable, GDScriptWarning::NARROWING_CONVERSION);
 						}
 #endif // DEBUG_ENABLED
 					}
 				}
 
-				if (member.variable->datatype.is_variant() && has_valid_getter && has_valid_setter) {
-					if (!is_type_compatible(getter_function->datatype, setter_function->parameters[0]->datatype, true)) {
-						push_error(vformat(R"(Getter with type "%s" cannot be used along with setter of type "%s".)", getter_function->datatype.to_string(), setter_function->parameters[0]->datatype.to_string()), member.variable);
+				if (member.variable->type_constraint.is_variant() && has_valid_getter && has_valid_setter) {
+					if (!is_type_compatible(getter_function->return_type_constraint.as_hard_type(), setter_function->parameters[0]->type_constraint, true)) {
+						push_error(vformat(R"(Getter with type "%s" cannot be used along with setter of type "%s".)", getter_function->return_type_constraint.to_string_strict(), setter_function->parameters[0]->type_constraint.to_string()), member.variable);
 					}
 				}
 			}
@@ -1636,7 +1660,7 @@ void GDScriptAnalyzer::resolve_class_body(GDScriptParser::ClassNode *p_class, co
 						} else if (!implemented_funcs.has(member.function->identifier->name)) {
 							const String class_name = p_class->identifier == nullptr ? p_class->fqcn.get_file() : String(p_class->identifier->name);
 							const String base_class_name = base_class->identifier == nullptr ? base_class->fqcn.get_file() : String(base_class->identifier->name);
-							push_error(vformat(R"*(Class "%s" must implement "%s.%s()" and other inherited abstract methods or be marked as "@abstract".)*", class_name, base_class_name, member.function->identifier->name), p_class);
+							push_error(vformat(R"*(Class "%s" must implement "%s.%s()" and other inherited abstract methods or be marked as "@abstract".)*", class_name, base_class_name, member.function->identifier->name), p_class, p_class->extends_start_line, p_class->extends_start_column, p_class->extends_end_line, p_class->extends_end_column);
 							break;
 						}
 					} else {
@@ -1663,8 +1687,7 @@ void GDScriptAnalyzer::resolve_class_body(GDScriptParser::ClassNode *p_class, bo
 	resolve_class_body(p_class);
 
 	if (p_recursive) {
-		for (int i = 0; i < p_class->members.size(); i++) {
-			GDScriptParser::ClassNode::Member member = p_class->members[i];
+		for (const GDScriptParser::ClassNode::Member &member : p_class->members) {
 			if (member.type == GDScriptParser::ClassNode::Member::CLASS) {
 				resolve_class_body(member.m_class, true);
 			}
@@ -1769,7 +1792,7 @@ void GDScriptAnalyzer::resolve_annotation(GDScriptParser::AnnotationNode *p_anno
 
 	const MethodInfo &annotation_info = parser->valid_annotations[p_annotation->name].info;
 
-	for (int64_t i = 0, j = 0; i < p_annotation->arguments.size(); i++) {
+	for (uint32_t i = 0, j = 0; i < p_annotation->arguments.size(); i++) {
 		GDScriptParser::ExpressionNode *argument = p_annotation->arguments[i];
 		const PropertyInfo &argument_info = annotation_info.arguments[j];
 
@@ -1794,7 +1817,7 @@ void GDScriptAnalyzer::resolve_annotation(GDScriptParser::AnnotationNode *p_anno
 #endif // DEBUG_ENABLED
 
 			if (!Variant::can_convert_strict(value.get_type(), argument_info.type)) {
-				push_error(vformat(R"(Invalid argument for annotation "%s": argument %d should be "%s" but is "%s".)", p_annotation->name, i + 1, Variant::get_type_name(argument_info.type), argument->get_datatype().to_string()), argument);
+				push_error(vformat(R"(Invalid argument for annotation "%s": argument %d should be "%s" but is "%s".)", p_annotation->name, i + 1, Variant::get_type_name(argument_info.type), argument->type_constraint.to_string()), argument);
 				return;
 			}
 
@@ -1822,7 +1845,7 @@ void GDScriptAnalyzer::resolve_function_signature(GDScriptParser::FunctionNode *
 
 	StringName function_name = p_function->identifier != nullptr ? p_function->identifier->name : StringName();
 
-	if (p_function->get_datatype().is_resolving()) {
+	if (p_function->return_type_constraint.is_resolving()) {
 		push_error(vformat(R"(Could not resolve function "%s": Cyclic reference.)", function_name), p_source);
 		return;
 	}
@@ -1849,40 +1872,30 @@ void GDScriptAnalyzer::resolve_function_signature(GDScriptParser::FunctionNode *
 		method_info.flags |= MethodFlags::METHOD_FLAG_STATIC;
 	}
 
-	GDScriptParser::DataType prev_datatype = p_function->get_datatype();
+	GDScriptParser::DataType prev_datatype = p_function->return_type_constraint;
 
 	GDScriptParser::DataType resolving_datatype;
 	resolving_datatype.kind = GDScriptParser::DataType::RESOLVING;
-	p_function->set_datatype(resolving_datatype);
+	p_function->return_type_constraint = resolving_datatype;
 
 #ifdef TOOLS_ENABLED
 	int default_value_count = 0;
 #endif // TOOLS_ENABLED
 
+	for (GDScriptParser::ParameterNode *param : p_function->parameters) {
+		resolve_parameter(param);
+		method_info.arguments.push_back(param->type_constraint.to_property_info(param->identifier->name));
 #ifdef DEBUG_ENABLED
-	String function_visible_name = function_name;
-	if (function_name == StringName()) {
-		function_visible_name = p_is_lambda ? "<anonymous lambda>" : "<unknown function>";
-	}
+		is_shadowing(param->identifier, "function parameter", true);
 #endif // DEBUG_ENABLED
 
-	for (int i = 0; i < p_function->parameters.size(); i++) {
-		resolve_parameter(p_function->parameters[i]);
-		method_info.arguments.push_back(p_function->parameters[i]->get_datatype().to_property_info(p_function->parameters[i]->identifier->name));
-#ifdef DEBUG_ENABLED
-		if (p_function->parameters[i]->usages == 0 && !String(p_function->parameters[i]->identifier->name).begins_with("_") && !p_function->is_abstract) {
-			parser->push_warning(p_function->parameters[i]->identifier, GDScriptWarning::UNUSED_PARAMETER, function_visible_name, p_function->parameters[i]->identifier->name);
-		}
-		is_shadowing(p_function->parameters[i]->identifier, "function parameter", true);
-#endif // DEBUG_ENABLED
-
-		if (p_function->parameters[i]->initializer) {
+		if (param->initializer) {
 #ifdef TOOLS_ENABLED
 			default_value_count++;
 #endif // TOOLS_ENABLED
 
-			if (p_function->parameters[i]->initializer->is_constant) {
-				p_function->default_arg_values.push_back(p_function->parameters[i]->initializer->reduced_value);
+			if (param->initializer->is_constant) {
+				p_function->default_arg_values.push_back(param->initializer->reduced_value);
 			} else {
 				p_function->default_arg_values.push_back(Variant()); // Prevent shift.
 			}
@@ -1892,7 +1905,7 @@ void GDScriptAnalyzer::resolve_function_signature(GDScriptParser::FunctionNode *
 	if (p_function->is_vararg()) {
 		resolve_parameter(p_function->rest_parameter);
 		if (p_function->rest_parameter->datatype_specifier != nullptr) {
-			GDScriptParser::DataType specified_type = p_function->rest_parameter->get_datatype();
+			GDScriptParser::DataType specified_type = p_function->rest_parameter->type_constraint;
 			if (specified_type.kind != GDScriptParser::DataType::BUILTIN || specified_type.builtin_type != Variant::ARRAY) {
 				push_error(vformat(R"(The rest parameter type must be "Array", but "%s" is specified.)", specified_type.to_string()), p_function->rest_parameter->datatype_specifier);
 			} else if ((specified_type.has_container_element_type(0) && !specified_type.get_container_element_type(0).is_variant())) {
@@ -1903,24 +1916,18 @@ void GDScriptAnalyzer::resolve_function_signature(GDScriptParser::FunctionNode *
 			inferred_type.type_source = GDScriptParser::DataType::INFERRED;
 			inferred_type.kind = GDScriptParser::DataType::BUILTIN;
 			inferred_type.builtin_type = Variant::ARRAY;
-			p_function->rest_parameter->set_datatype(inferred_type);
-#ifdef DEBUG_ENABLED
-			parser->push_warning(p_function->rest_parameter, GDScriptWarning::UNTYPED_DECLARATION, "Parameter", p_function->rest_parameter->identifier->name);
-#endif
+			p_function->rest_parameter->type_constraint = inferred_type;
 		}
 #ifdef DEBUG_ENABLED
-		if (p_function->rest_parameter->usages == 0 && !String(p_function->rest_parameter->identifier->name).begins_with("_") && !p_function->is_abstract) {
-			parser->push_warning(p_function->rest_parameter->identifier, GDScriptWarning::UNUSED_PARAMETER, function_visible_name, p_function->rest_parameter->identifier->name);
-		}
 		is_shadowing(p_function->rest_parameter->identifier, "function parameter", true);
 #endif // DEBUG_ENABLED
 	}
 
 	if (!p_is_lambda && function_name == GDScriptLanguage::get_singleton()->strings._init) {
 		// Constructor.
-		GDScriptParser::DataType return_type = parser->current_class->get_datatype();
+		GDScriptParser::DataType return_type = parser->current_class->self_type;
 		return_type.is_meta_type = false;
-		p_function->set_datatype(return_type);
+		p_function->return_type_constraint = return_type;
 		if (p_function->return_type) {
 			GDScriptParser::DataType declared_return = resolve_datatype(p_function->return_type);
 			if (declared_return.kind != GDScriptParser::DataType::BUILTIN || declared_return.builtin_type != Variant::NIL) {
@@ -1929,10 +1936,14 @@ void GDScriptAnalyzer::resolve_function_signature(GDScriptParser::FunctionNode *
 		}
 	} else if (!p_is_lambda && function_name == GDScriptLanguage::get_singleton()->strings._static_init) {
 		// Static constructor.
+
 		GDScriptParser::DataType return_type;
 		return_type.kind = GDScriptParser::DataType::BUILTIN;
 		return_type.builtin_type = Variant::NIL;
-		p_function->set_datatype(return_type);
+		return_type.type_source = GDScriptParser::DataType::ANNOTATED_INFERRED;
+
+		p_function->return_type_constraint = return_type;
+
 		if (p_function->return_type) {
 			GDScriptParser::DataType declared_return = resolve_datatype(p_function->return_type);
 			if (declared_return.kind != GDScriptParser::DataType::BUILTIN || declared_return.builtin_type != Variant::NIL) {
@@ -1941,14 +1952,14 @@ void GDScriptAnalyzer::resolve_function_signature(GDScriptParser::FunctionNode *
 		}
 	} else {
 		if (p_function->return_type != nullptr) {
-			p_function->set_datatype(type_from_metatype(resolve_datatype(p_function->return_type)));
+			p_function->return_type_constraint = type_from_metatype(resolve_datatype(p_function->return_type));
 		} else {
 			// In case the function is not typed, we can safely assume it's a Variant, so it's okay to mark as "inferred" here.
 			// It's not "undetected" to not mix up with unknown functions.
 			GDScriptParser::DataType return_type;
 			return_type.type_source = GDScriptParser::DataType::INFERRED;
 			return_type.kind = GDScriptParser::DataType::VARIANT;
-			p_function->set_datatype(return_type);
+			p_function->return_type_constraint = return_type;
 		}
 
 #ifdef TOOLS_ENABLED
@@ -1967,7 +1978,7 @@ void GDScriptAnalyzer::resolve_function_signature(GDScriptParser::FunctionNode *
 			if (p_function->return_type == nullptr) {
 				// GH-118877. We decided to make an exception to maintain compatibility, since the problem can only be detected at runtime.
 #ifdef DISABLE_DEPRECATED
-				p_function->set_datatype(parent_return_type);
+				p_function->return_type_constraint = parent_return_type;
 #else // !DISABLE_DEPRECATED
 				if (function_name == GDScriptLanguage::get_singleton()->strings._get_property_list && method_flags.has_flag(METHOD_FLAG_VIRTUAL)) {
 					GDScriptParser::DataType array_type;
@@ -1975,14 +1986,14 @@ void GDScriptAnalyzer::resolve_function_signature(GDScriptParser::FunctionNode *
 					array_type.kind = GDScriptParser::DataType::BUILTIN;
 					array_type.builtin_type = Variant::ARRAY;
 
-					p_function->set_datatype(array_type);
+					p_function->return_type_constraint = array_type;
 				} else {
-					p_function->set_datatype(parent_return_type);
+					p_function->return_type_constraint = parent_return_type;
 				}
 #endif // DISABLE_DEPRECATED
 			} else {
 				// Check return type covariance.
-				GDScriptParser::DataType return_type = p_function->get_datatype();
+				GDScriptParser::DataType return_type = p_function->return_type_constraint;
 				if (return_type.is_variant()) {
 					// `is_type_compatible()` returns `true` if one of the types is `Variant`.
 					// Don't allow an explicitly specified `Variant` if the parent return type is narrower.
@@ -2007,12 +2018,12 @@ void GDScriptAnalyzer::resolve_function_signature(GDScriptParser::FunctionNode *
 			valid = valid && current_min_argc <= parent_min_argc && parent_max_argc <= current_max_argc;
 
 			if (valid) {
-				int i = 0;
+				uint32_t i = 0;
 				for (const GDScriptParser::DataType &parent_par_type : parameters_types) {
 					if (i >= p_function->parameters.size()) {
 						break;
 					}
-					const GDScriptParser::DataType &current_par_type = p_function->parameters[i]->datatype;
+					const GDScriptParser::DataType &current_par_type = p_function->parameters[i]->type_constraint;
 					i++;
 					// Check parameter type contravariance.
 					if (parent_par_type.is_variant() && parent_par_type.is_hard_type()) {
@@ -2071,17 +2082,21 @@ void GDScriptAnalyzer::resolve_function_signature(GDScriptParser::FunctionNode *
 	}
 
 #ifdef DEBUG_ENABLED
+	String function_visible_name = function_name;
+	if (function_name == StringName()) {
+		function_visible_name = p_is_lambda ? "<anonymous lambda>" : "<unknown function>";
+	}
 	if (p_function->return_type == nullptr) {
 		parser->push_warning(p_function->start_line, p_function->start_column, p_function->header_end_line, p_function->header_end_column, GDScriptWarning::UNTYPED_DECLARATION, "Function", function_visible_name);
 	}
 #endif // DEBUG_ENABLED
 
 	method_info.default_arguments.append_array(p_function->default_arg_values);
-	method_info.return_val = p_function->get_datatype().to_property_info("");
+	method_info.return_val = p_function->return_type_constraint.to_property_info("");
 	p_function->info = method_info;
 
-	if (p_function->get_datatype().is_resolving()) {
-		p_function->set_datatype(prev_datatype);
+	if (p_function->return_type_constraint.is_resolving()) {
+		p_function->return_type_constraint = prev_datatype;
 	}
 
 	parser->current_function = previous_function;
@@ -2117,13 +2132,31 @@ void GDScriptAnalyzer::resolve_function_body(GDScriptParser::FunctionNode *p_fun
 	static_context = p_function->is_static;
 
 	resolve_suite(p_function->body);
+#ifdef DEBUG_ENABLED
+	const StringName function_name = p_function->identifier != nullptr ? p_function->identifier->name : StringName();
+	String function_visible_name = function_name;
+	if (function_name == StringName()) {
+		function_visible_name = p_is_lambda ? "<anonymous lambda>" : "<unknown function>";
+	}
 
-	if (!p_function->get_datatype().is_hard_type() && p_function->body->get_datatype().is_set()) {
+	for (const GDScriptParser::ParameterNode *const param : p_function->parameters) {
+		if (param->usages == 0 && !String(param->identifier->name).begins_with("_")) {
+			parser->push_warning(param->identifier, GDScriptWarning::UNUSED_PARAMETER, function_visible_name, param->identifier->name);
+		}
+	}
+
+	if (p_function->is_vararg() && p_function->rest_parameter->usages == 0 && !String(p_function->rest_parameter->identifier->name).begins_with("_")) {
+		parser->push_warning(p_function->rest_parameter->identifier, GDScriptWarning::UNUSED_PARAMETER, function_visible_name, p_function->rest_parameter->identifier->name);
+	}
+
+#endif //DEBUG_ENABLED
+
+	if (!p_function->return_type_constraint.is_hard_type() && p_function->body->suite_type.is_set()) {
 		// Use the suite inferred type if return isn't explicitly set.
-		p_function->set_datatype(p_function->body->get_datatype());
-	} else if (p_function->get_datatype().is_hard_type() && (p_function->get_datatype().kind != GDScriptParser::DataType::BUILTIN || p_function->get_datatype().builtin_type != Variant::NIL)) {
+		p_function->return_type_constraint = p_function->body->suite_type;
+	} else if (p_function->return_type_constraint.is_hard_type() && (p_function->return_type_constraint.kind != GDScriptParser::DataType::BUILTIN || p_function->return_type_constraint.builtin_type != Variant::NIL)) {
 		if (!p_function->body->has_return && (p_is_lambda || p_function->identifier->name != GDScriptLanguage::get_singleton()->strings._init)) {
-			push_error(R"(Not all code paths return a value.)", p_function);
+			push_error(R"(Not all code paths return a value.)", p_function->return_type ? static_cast<GDScriptParser::Node *>(p_function->return_type) : static_cast<GDScriptParser::Node *>(p_function));
 		}
 	}
 
@@ -2131,36 +2164,8 @@ void GDScriptAnalyzer::resolve_function_body(GDScriptParser::FunctionNode *p_fun
 	static_context = previous_static_context;
 }
 
-void GDScriptAnalyzer::decide_suite_type(GDScriptParser::Node *p_suite, GDScriptParser::Node *p_statement) {
-	if (p_statement == nullptr) {
-		return;
-	}
-	switch (p_statement->type) {
-		case GDScriptParser::Node::IF:
-		case GDScriptParser::Node::FOR:
-		case GDScriptParser::Node::MATCH:
-		case GDScriptParser::Node::PATTERN:
-		case GDScriptParser::Node::RETURN:
-		case GDScriptParser::Node::WHILE:
-			// Use return or nested suite type as this suite type.
-			if (p_suite->get_datatype().is_set() && (p_suite->get_datatype() != p_statement->get_datatype())) {
-				// Mixed types.
-				// TODO: This could use the common supertype instead.
-				p_suite->datatype.kind = GDScriptParser::DataType::VARIANT;
-				p_suite->datatype.type_source = GDScriptParser::DataType::UNDETECTED;
-			} else {
-				p_suite->set_datatype(p_statement->get_datatype());
-				p_suite->datatype.type_source = GDScriptParser::DataType::INFERRED;
-			}
-			break;
-		default:
-			break;
-	}
-}
-
 void GDScriptAnalyzer::resolve_suite(GDScriptParser::SuiteNode *p_suite, bool p_is_root) {
-	for (int i = 0; i < p_suite->statements.size(); i++) {
-		GDScriptParser::Node *stmt = p_suite->statements[i];
+	for (GDScriptParser::Node *stmt : p_suite->statements) {
 		// Apply annotations.
 		for (GDScriptParser::AnnotationNode *&E : stmt->annotations) {
 			resolve_annotation(E);
@@ -2169,8 +2174,76 @@ void GDScriptAnalyzer::resolve_suite(GDScriptParser::SuiteNode *p_suite, bool p_
 
 		resolve_node(stmt, p_is_root);
 		resolve_pending_lambda_bodies();
-		decide_suite_type(p_suite, stmt);
+
+		// Decide the suite type. TODO: This could probably be simplified by doing this in `resolve_return` and applying it directly to `current_function`.
+
+		GDScriptParser::DataType statement_type;
+		switch (stmt->type) {
+			case GDScriptParser::Node::IF: {
+				if (GDScriptParser::SuiteNode *sub_suite = static_cast<GDScriptParser::IfNode *>(stmt)->true_block; sub_suite) {
+					statement_type = sub_suite->suite_type;
+					break;
+				}
+				continue;
+			}
+			case GDScriptParser::Node::FOR: {
+				if (GDScriptParser::SuiteNode *sub_suite = static_cast<GDScriptParser::ForNode *>(stmt)->loop; sub_suite) {
+					statement_type = sub_suite->suite_type;
+					break;
+				}
+				continue;
+			}
+			case GDScriptParser::Node::WHILE: {
+				if (GDScriptParser::SuiteNode *sub_suite = static_cast<GDScriptParser::WhileNode *>(stmt)->loop; sub_suite) {
+					statement_type = sub_suite->suite_type;
+					break;
+				}
+				continue;
+			}
+			case GDScriptParser::Node::RETURN: {
+				statement_type = static_cast<GDScriptParser::ReturnNode *>(stmt)->return_type;
+			} break;
+			default:
+				continue;
+		}
+
+		// Use return or nested suite type as this suite type.
+		if (p_suite->suite_type.is_set() && (p_suite->suite_type != statement_type)) {
+			// Mixed types.
+			// TODO: This could use the common supertype instead.
+			p_suite->suite_type.kind = GDScriptParser::DataType::VARIANT;
+			p_suite->suite_type.type_source = GDScriptParser::DataType::UNDETECTED;
+		} else {
+			p_suite->suite_type = statement_type;
+			p_suite->suite_type.type_source = GDScriptParser::DataType::INFERRED;
+		}
 	}
+#ifdef DEBUG_ENABLED
+	for (const GDScriptParser::SuiteNode::Local &local : p_suite->locals) {
+		int usages = -1;
+		GDScriptWarning::Code warning;
+		const GDScriptParser::Node *node;
+
+		switch (local.type) {
+			case GDScriptParser::SuiteNode::Local::VARIABLE:
+				usages = local.variable->usages;
+				warning = GDScriptWarning::UNUSED_VARIABLE;
+				node = local.variable;
+				break;
+			case GDScriptParser::SuiteNode::Local::CONSTANT:
+				usages = local.constant->usages;
+				warning = GDScriptWarning::UNUSED_LOCAL_CONSTANT;
+				node = local.constant;
+				break;
+			default:
+				continue;
+		}
+		if (usages == 0 && !String(local.name).begins_with("_")) {
+			parser->push_warning(node, warning, local.name);
+		}
+	}
+
+#endif // DEBUG_ENABLED
 }
 
 void GDScriptAnalyzer::resolve_assignable(GDScriptParser::AssignableNode *p_assignable, const char *p_kind) {
@@ -2227,7 +2300,7 @@ void GDScriptAnalyzer::resolve_assignable(GDScriptParser::AssignableNode *p_assi
 		if (has_specified_type && p_assignable->initializer->is_constant) {
 			update_const_expression_builtin_type(p_assignable->initializer, specified_type, "assign");
 		}
-		GDScriptParser::DataType initializer_type = p_assignable->initializer->get_datatype();
+		GDScriptParser::DataType initializer_type = p_assignable->initializer->type_constraint;
 
 		if (p_assignable->infer_datatype) {
 			if (!initializer_type.is_set() || initializer_type.has_no_type() || !initializer_type.is_hard_type()) {
@@ -2302,7 +2375,7 @@ void GDScriptAnalyzer::resolve_assignable(GDScriptParser::AssignableNode *p_assi
 		if (p_assignable->infer_datatype || is_constant) {
 			// Do not produce the `INFERRED_DECLARATION` warning on type import because there is no way to specify the true type.
 			// And removing the metatype makes it impossible to use the constant as a type hint (especially for enums).
-			const bool is_type_import = is_constant && p_assignable->initializer != nullptr && p_assignable->initializer->datatype.is_meta_type;
+			const bool is_type_import = is_constant && p_assignable->initializer != nullptr && p_assignable->initializer->type_constraint.is_meta_type;
 			if (!is_type_import) {
 				parser->push_warning(p_assignable, GDScriptWarning::INFERRED_DECLARATION, declaration_type, p_assignable->identifier->name);
 			}
@@ -2326,7 +2399,7 @@ void GDScriptAnalyzer::resolve_assignable(GDScriptParser::AssignableNode *p_assi
 
 	type.is_constant = is_constant;
 	type.is_read_only = false;
-	p_assignable->set_datatype(type);
+	p_assignable->type_constraint = type;
 }
 
 void GDScriptAnalyzer::resolve_variable(GDScriptParser::VariableNode *p_variable, bool p_is_local) {
@@ -2334,11 +2407,6 @@ void GDScriptAnalyzer::resolve_variable(GDScriptParser::VariableNode *p_variable
 	resolve_assignable(p_variable, kind);
 
 #ifdef DEBUG_ENABLED
-	if (p_is_local) {
-		if (p_variable->usages == 0 && !String(p_variable->identifier->name).begins_with("_")) {
-			parser->push_warning(p_variable, GDScriptWarning::UNUSED_VARIABLE, p_variable->identifier->name);
-		}
-	}
 	is_shadowing(p_variable->identifier, kind, p_is_local);
 #endif // DEBUG_ENABLED
 }
@@ -2348,11 +2416,6 @@ void GDScriptAnalyzer::resolve_constant(GDScriptParser::ConstantNode *p_constant
 	resolve_assignable(p_constant, kind);
 
 #ifdef DEBUG_ENABLED
-	if (p_is_local) {
-		if (p_constant->usages == 0 && !String(p_constant->identifier->name).begins_with("_")) {
-			parser->push_warning(p_constant, GDScriptWarning::UNUSED_LOCAL_CONSTANT, p_constant->identifier->name);
-		}
-	}
 	is_shadowing(p_constant->identifier, kind, p_is_local);
 #endif // DEBUG_ENABLED
 }
@@ -2366,11 +2429,9 @@ void GDScriptAnalyzer::resolve_if(GDScriptParser::IfNode *p_if) {
 	reduce_expression(p_if->condition);
 
 	resolve_suite(p_if->true_block);
-	p_if->set_datatype(p_if->true_block->get_datatype());
 
 	if (p_if->false_block != nullptr) {
 		resolve_suite(p_if->false_block);
-		decide_suite_type(p_if, p_if->false_block);
 	}
 }
 
@@ -2399,7 +2460,7 @@ void GDScriptAnalyzer::resolve_for(GDScriptParser::ForNode *p_for) {
 			}
 		}
 
-		list_type = p_for->list->get_datatype();
+		list_type = p_for->list->type_constraint;
 
 		if (!list_type.is_hard_type()) {
 			mark_node_unsafe(p_for->list);
@@ -2473,9 +2534,9 @@ void GDScriptAnalyzer::resolve_for(GDScriptParser::ForNode *p_for) {
 					}
 				}
 			}
-			p_for->variable->set_datatype(specified_type);
+			p_for->variable->type_constraint = specified_type;
 		} else {
-			p_for->variable->set_datatype(variable_type);
+			p_for->variable->type_constraint = variable_type;
 #ifdef DEBUG_ENABLED
 			if (variable_type.is_hard_type()) {
 				parser->push_warning(p_for->variable, GDScriptWarning::INFERRED_DECLARATION, R"("for" iterator variable)", p_for->variable->name);
@@ -2487,7 +2548,6 @@ void GDScriptAnalyzer::resolve_for(GDScriptParser::ForNode *p_for) {
 	}
 
 	resolve_suite(p_for->loop);
-	p_for->set_datatype(p_for->loop->get_datatype());
 #ifdef DEBUG_ENABLED
 	if (p_for->variable) {
 		is_shadowing(p_for->variable, R"("for" iterator variable)", true);
@@ -2498,19 +2558,16 @@ void GDScriptAnalyzer::resolve_for(GDScriptParser::ForNode *p_for) {
 void GDScriptAnalyzer::resolve_while(GDScriptParser::WhileNode *p_while) {
 	reduce_expression(p_while->condition);
 	resolve_suite(p_while->loop);
-	p_while->set_datatype(p_while->loop->get_datatype());
 }
 
 void GDScriptAnalyzer::resolve_assert(GDScriptParser::AssertNode *p_assert) {
 	reduce_expression(p_assert->condition);
 	if (p_assert->message != nullptr) {
 		reduce_expression(p_assert->message);
-		if (!p_assert->message->get_datatype().has_no_type() && (p_assert->message->get_datatype().kind != GDScriptParser::DataType::BUILTIN || p_assert->message->get_datatype().builtin_type != Variant::STRING)) {
+		if (!p_assert->message->type_constraint.has_no_type() && (p_assert->message->type_constraint.kind != GDScriptParser::DataType::BUILTIN || p_assert->message->type_constraint.builtin_type != Variant::STRING)) {
 			push_error(R"(Expected string for assert error message.)", p_assert->message);
 		}
 	}
-
-	p_assert->set_datatype(p_assert->condition->get_datatype());
 
 #ifdef DEBUG_ENABLED
 	if (p_assert->condition->is_constant) {
@@ -2526,10 +2583,8 @@ void GDScriptAnalyzer::resolve_assert(GDScriptParser::AssertNode *p_assert) {
 void GDScriptAnalyzer::resolve_match(GDScriptParser::MatchNode *p_match) {
 	reduce_expression(p_match->test);
 
-	for (int i = 0; i < p_match->branches.size(); i++) {
-		resolve_match_branch(p_match->branches[i], p_match->test);
-
-		decide_suite_type(p_match, p_match->branches[i]);
+	for (GDScriptParser::MatchBranchNode *branch : p_match->branches) {
+		resolve_match_branch(branch, p_match->test);
 	}
 }
 
@@ -2540,8 +2595,8 @@ void GDScriptAnalyzer::resolve_match_branch(GDScriptParser::MatchBranchNode *p_m
 		E->apply(parser, p_match_branch, nullptr); // TODO: Provide `p_class`.
 	}
 
-	for (int i = 0; i < p_match_branch->patterns.size(); i++) {
-		resolve_match_pattern(p_match_branch->patterns[i], p_match_test);
+	for (GDScriptParser::PatternNode *pattern : p_match_branch->patterns) {
+		resolve_match_pattern(pattern, p_match_test);
 	}
 
 	if (p_match_branch->guard_body) {
@@ -2550,7 +2605,15 @@ void GDScriptAnalyzer::resolve_match_branch(GDScriptParser::MatchBranchNode *p_m
 
 	resolve_suite(p_match_branch->block);
 
-	decide_suite_type(p_match_branch, p_match_branch->block);
+#ifdef DEBUG_ENABLED
+	if (p_match_branch->patterns.size() == 1) {
+		for (const KeyValue<StringName, GDScriptParser::IdentifierNode *> &E : p_match_branch->patterns[0]->binds) {
+			if (E.value->usages == 0 && !String(E.value->name).begins_with("_")) {
+				parser->push_warning(E.value, GDScriptWarning::UNUSED_VARIABLE, E.value->name);
+			}
+		}
+	}
+#endif // DEBUG_ENABLED
 }
 
 void GDScriptAnalyzer::resolve_match_pattern(GDScriptParser::PatternNode *p_match_pattern, GDScriptParser::ExpressionNode *p_match_test) {
@@ -2558,20 +2621,16 @@ void GDScriptAnalyzer::resolve_match_pattern(GDScriptParser::PatternNode *p_matc
 		return;
 	}
 
-	GDScriptParser::DataType result;
-
 	switch (p_match_pattern->pattern_type) {
 		case GDScriptParser::PatternNode::PT_LITERAL:
 			if (p_match_pattern->literal) {
 				reduce_literal(p_match_pattern->literal);
-				result = p_match_pattern->literal->get_datatype();
 			}
 			break;
 		case GDScriptParser::PatternNode::PT_EXPRESSION:
 			if (p_match_pattern->expression) {
 				GDScriptParser::ExpressionNode *expr = p_match_pattern->expression;
 				reduce_expression(expr);
-				result = expr->get_datatype();
 				if (!expr->is_constant) {
 					while (expr && expr->type == GDScriptParser::Node::SUBSCRIPT) {
 						GDScriptParser::SubscriptNode *sub = static_cast<GDScriptParser::SubscriptNode *>(expr);
@@ -2587,55 +2646,46 @@ void GDScriptAnalyzer::resolve_match_pattern(GDScriptParser::PatternNode *p_matc
 				}
 			}
 			break;
-		case GDScriptParser::PatternNode::PT_BIND:
+		case GDScriptParser::PatternNode::PT_BIND: {
+			GDScriptParser::DataType result;
 			if (p_match_test != nullptr) {
-				result = p_match_test->get_datatype();
+				result = p_match_test->type_constraint;
 			} else {
 				result.kind = GDScriptParser::DataType::VARIANT;
 			}
-			p_match_pattern->bind->set_datatype(result);
+			p_match_pattern->bind->type_constraint = result;
 #ifdef DEBUG_ENABLED
 			is_shadowing(p_match_pattern->bind, "pattern bind", true);
-			if (p_match_pattern->bind->usages == 0 && !String(p_match_pattern->bind->name).begins_with("_")) {
-				parser->push_warning(p_match_pattern->bind, GDScriptWarning::UNUSED_VARIABLE, p_match_pattern->bind->name);
-			}
 #endif // DEBUG_ENABLED
-			break;
+		} break;
 		case GDScriptParser::PatternNode::PT_ARRAY:
-			for (int i = 0; i < p_match_pattern->array.size(); i++) {
-				resolve_match_pattern(p_match_pattern->array[i], nullptr);
-				decide_suite_type(p_match_pattern, p_match_pattern->array[i]);
+			for (GDScriptParser::PatternNode *element_pattern : p_match_pattern->array) {
+				resolve_match_pattern(element_pattern, nullptr);
 			}
-			result = p_match_pattern->get_datatype();
 			break;
 		case GDScriptParser::PatternNode::PT_DICTIONARY:
-			for (int i = 0; i < p_match_pattern->dictionary.size(); i++) {
-				if (p_match_pattern->dictionary[i].key) {
-					reduce_expression(p_match_pattern->dictionary[i].key);
-					if (!p_match_pattern->dictionary[i].key->is_constant) {
-						push_error(R"(Expression in dictionary pattern key must be a constant.)", p_match_pattern->dictionary[i].key);
+			for (const GDScriptParser::PatternNode::Pair &element_pattern : p_match_pattern->dictionary) {
+				if (element_pattern.key) {
+					reduce_expression(element_pattern.key);
+					if (!element_pattern.key->is_constant) {
+						push_error(R"(Expression in dictionary pattern key must be a constant.)", element_pattern.key);
 					}
 				}
 
-				if (p_match_pattern->dictionary[i].value_pattern) {
-					resolve_match_pattern(p_match_pattern->dictionary[i].value_pattern, nullptr);
-					decide_suite_type(p_match_pattern, p_match_pattern->dictionary[i].value_pattern);
+				if (element_pattern.value_pattern) {
+					resolve_match_pattern(element_pattern.value_pattern, nullptr);
 				}
 			}
-			result = p_match_pattern->get_datatype();
 			break;
 		case GDScriptParser::PatternNode::PT_WILDCARD:
 		case GDScriptParser::PatternNode::PT_REST:
-			result.kind = GDScriptParser::DataType::VARIANT;
 			break;
 	}
-
-	p_match_pattern->set_datatype(result);
 }
 
 void GDScriptAnalyzer::resolve_return(GDScriptParser::ReturnNode *p_return) {
 	const bool has_expected_type = parser->current_function != nullptr;
-	const GDScriptParser::DataType expected_type = has_expected_type ? parser->current_function->get_datatype() : GDScriptParser::DataType();
+	const GDScriptParser::DataType expected_type = has_expected_type ? parser->current_function->return_type_constraint : GDScriptParser::DataType();
 
 	GDScriptParser::DataType result;
 
@@ -2656,11 +2706,11 @@ void GDScriptAnalyzer::resolve_return(GDScriptParser::ReturnNode *p_return) {
 		}
 		if (is_void_function) {
 			p_return->void_return = true;
-			const GDScriptParser::DataType &return_type = p_return->return_value->datatype;
+			const GDScriptParser::DataType &return_type = p_return->return_value->type_constraint;
 			if (is_call && !return_type.is_hard_type()) {
+#ifdef DEBUG_ENABLED
 				String function_name = parser->current_function->identifier ? parser->current_function->identifier->name.string() : String("<anonymous function>");
 				String called_function_name = static_cast<GDScriptParser::CallNode *>(p_return->return_value)->function_name.string();
-#ifdef DEBUG_ENABLED
 				parser->push_warning(p_return, GDScriptWarning::UNSAFE_VOID_RETURN, function_name, called_function_name);
 #endif // DEBUG_ENABLED
 				mark_node_unsafe(p_return);
@@ -2683,7 +2733,7 @@ void GDScriptAnalyzer::resolve_return(GDScriptParser::ReturnNode *p_return) {
 			if (has_expected_type && expected_type.is_hard_type() && p_return->return_value->is_constant) {
 				update_const_expression_builtin_type(p_return->return_value, expected_type, "return");
 			}
-			result = p_return->return_value->get_datatype();
+			result = p_return->return_value->type_constraint;
 		}
 	}
 
@@ -2691,9 +2741,6 @@ void GDScriptAnalyzer::resolve_return(GDScriptParser::ReturnNode *p_return) {
 		if (result.is_variant() || !result.is_hard_type()) {
 			p_return->use_conversion = true;
 			mark_node_unsafe(p_return);
-			if (!is_type_compatible(expected_type, result, true, p_return)) {
-				downgrade_node_type_source(p_return);
-			}
 		} else if (!is_type_compatible(expected_type, result, true, p_return)) {
 			if (is_type_compatible(result, expected_type)) {
 				p_return->use_conversion = true;
@@ -2713,7 +2760,7 @@ void GDScriptAnalyzer::resolve_return(GDScriptParser::ReturnNode *p_return) {
 		}
 	}
 
-	p_return->set_datatype(result);
+	p_return->return_type = result;
 }
 
 void GDScriptAnalyzer::reduce_expression(GDScriptParser::ExpressionNode *p_expression, bool p_is_root) {
@@ -2809,18 +2856,17 @@ void GDScriptAnalyzer::reduce_expression(GDScriptParser::ExpressionNode *p_expre
 			ERR_FAIL_MSG("Reaching unreachable case");
 	}
 
-	if (p_expression->get_datatype().kind == GDScriptParser::DataType::UNRESOLVED) {
+	if (p_expression->type_constraint.kind == GDScriptParser::DataType::UNRESOLVED) {
 		// Prevent `is_type_compatible()` errors for incomplete expressions.
 		// The error can still occur if `reduce_*()` is called directly.
 		GDScriptParser::DataType dummy;
 		dummy.kind = GDScriptParser::DataType::VARIANT;
-		p_expression->set_datatype(dummy);
+		p_expression->type_constraint = dummy;
 	}
 }
 
 void GDScriptAnalyzer::reduce_array(GDScriptParser::ArrayNode *p_array) {
-	for (int i = 0; i < p_array->elements.size(); i++) {
-		GDScriptParser::ExpressionNode *element = p_array->elements[i];
+	for (GDScriptParser::ExpressionNode *element : p_array->elements) {
 		reduce_expression(element);
 	}
 
@@ -2831,7 +2877,7 @@ void GDScriptAnalyzer::reduce_array(GDScriptParser::ArrayNode *p_array) {
 	arr_type.builtin_type = Variant::ARRAY;
 	arr_type.is_constant = true;
 
-	p_array->set_datatype(arr_type);
+	p_array->type_constraint = arr_type;
 }
 
 #ifdef DEBUG_ENABLED
@@ -2846,14 +2892,14 @@ static bool enum_has_value(const GDScriptParser::DataType p_type, int64_t p_valu
 #endif // DEBUG_ENABLED
 
 void GDScriptAnalyzer::update_const_expression_builtin_type(GDScriptParser::ExpressionNode *p_expression, const GDScriptParser::DataType &p_type, const char *p_usage, bool p_is_cast) {
-	if (p_expression->get_datatype() == p_type) {
+	if (p_expression->type_constraint == p_type) {
 		return;
 	}
 	if (p_type.kind != GDScriptParser::DataType::BUILTIN && p_type.kind != GDScriptParser::DataType::ENUM) {
 		return;
 	}
 
-	GDScriptParser::DataType expression_type = p_expression->get_datatype();
+	GDScriptParser::DataType expression_type = p_expression->type_constraint;
 	bool is_enum_cast = p_is_cast && p_type.kind == GDScriptParser::DataType::ENUM && p_type.is_meta_type == false && expression_type.builtin_type == Variant::INT;
 	if (!is_enum_cast && !is_type_compatible(p_type, expression_type, true, p_expression)) {
 		push_error(vformat(R"(Cannot %s a value of type "%s" as "%s".)", p_usage, expression_type.to_string(), p_type.to_string()), p_expression);
@@ -2873,7 +2919,7 @@ void GDScriptAnalyzer::update_const_expression_builtin_type(GDScriptParser::Expr
 #endif // DEBUG_ENABLED
 
 	if (value_type.builtin_type == p_type.builtin_type) {
-		p_expression->set_datatype(p_type);
+		p_expression->type_constraint = p_type;
 		return;
 	}
 
@@ -2893,7 +2939,7 @@ void GDScriptAnalyzer::update_const_expression_builtin_type(GDScriptParser::Expr
 #endif // DEBUG_ENABLED
 
 	p_expression->reduced_value = converted_to;
-	p_expression->set_datatype(p_type);
+	p_expression->type_constraint = p_type;
 }
 
 // When an array literal is stored (or passed as function argument) to a typed context, we then assume the array is typed.
@@ -2901,13 +2947,12 @@ void GDScriptAnalyzer::update_const_expression_builtin_type(GDScriptParser::Expr
 void GDScriptAnalyzer::update_array_literal_element_type(GDScriptParser::ArrayNode *p_array, const GDScriptParser::DataType &p_element_type) {
 	GDScriptParser::DataType expected_type = p_element_type;
 
-	for (int i = 0; i < p_array->elements.size(); i++) {
-		GDScriptParser::ExpressionNode *element_node = p_array->elements[i];
+	for (GDScriptParser::ExpressionNode *element_node : p_array->elements) {
 		if (element_node->is_constant) {
 			update_const_expression_builtin_type(element_node, expected_type, "include");
 		}
 		update_lambdas_from_typed_callable(element_node, expected_type);
-		const GDScriptParser::DataType &actual_type = element_node->get_datatype();
+		const GDScriptParser::DataType &actual_type = element_node->type_constraint;
 		if (actual_type.has_no_type() || actual_type.is_variant() || !actual_type.is_hard_type()) {
 			mark_node_unsafe(element_node);
 			continue;
@@ -2922,9 +2967,9 @@ void GDScriptAnalyzer::update_array_literal_element_type(GDScriptParser::ArrayNo
 		}
 	}
 
-	GDScriptParser::DataType array_type = p_array->get_datatype();
+	GDScriptParser::DataType array_type = p_array->type_constraint;
 	array_type.set_container_element_type(0, expected_type);
-	p_array->set_datatype(array_type);
+	p_array->type_constraint = array_type;
 }
 
 // When a dictionary literal is stored (or passed as function argument) to a typed context, we then assume the dictionary is typed.
@@ -2933,12 +2978,12 @@ void GDScriptAnalyzer::update_dictionary_literal_element_type(GDScriptParser::Di
 	GDScriptParser::DataType expected_key_type = p_key_element_type;
 	GDScriptParser::DataType expected_value_type = p_value_element_type;
 
-	for (int i = 0; i < p_dictionary->elements.size(); i++) {
+	for (uint32_t i = 0; i < p_dictionary->elements.size(); i++) {
 		GDScriptParser::ExpressionNode *key_element_node = p_dictionary->elements[i].key;
 		if (key_element_node->is_constant) {
 			update_const_expression_builtin_type(key_element_node, expected_key_type, "include");
 		}
-		const GDScriptParser::DataType &actual_key_type = key_element_node->get_datatype();
+		const GDScriptParser::DataType &actual_key_type = key_element_node->type_constraint;
 		if (actual_key_type.has_no_type() || actual_key_type.is_variant() || !actual_key_type.is_hard_type()) {
 			mark_node_unsafe(key_element_node);
 		} else if (!is_type_compatible(expected_key_type, actual_key_type, true, p_dictionary)) {
@@ -2955,7 +3000,7 @@ void GDScriptAnalyzer::update_dictionary_literal_element_type(GDScriptParser::Di
 			update_const_expression_builtin_type(value_element_node, expected_value_type, "include");
 		}
 		update_lambdas_from_typed_callable(value_element_node, expected_value_type);
-		const GDScriptParser::DataType &actual_value_type = value_element_node->get_datatype();
+		const GDScriptParser::DataType &actual_value_type = value_element_node->type_constraint;
 		if (actual_value_type.has_no_type() || actual_value_type.is_variant() || !actual_value_type.is_hard_type()) {
 			mark_node_unsafe(value_element_node);
 		} else if (!is_type_compatible(expected_value_type, actual_value_type, true, p_dictionary)) {
@@ -2968,10 +3013,10 @@ void GDScriptAnalyzer::update_dictionary_literal_element_type(GDScriptParser::Di
 		}
 	}
 
-	GDScriptParser::DataType dictionary_type = p_dictionary->get_datatype();
+	GDScriptParser::DataType dictionary_type = p_dictionary->type_constraint;
 	dictionary_type.set_container_element_type(0, expected_key_type);
 	dictionary_type.set_container_element_type(1, expected_value_type);
-	p_dictionary->set_datatype(dictionary_type);
+	p_dictionary->type_constraint = dictionary_type;
 }
 
 // Positionally propagates known parameter types into a lambda's untyped parameters. Positions
@@ -2990,20 +3035,20 @@ void GDScriptAnalyzer::update_lambda_parameter_types(GDScriptParser::LambdaNode 
 			continue;
 		}
 		GDScriptParser::ParameterNode *param = p_lambda->function->parameters[i];
-		if (param->datatype_specifier != nullptr || !param->get_datatype().is_variant()) {
+		if (param->datatype_specifier != nullptr || !param->type_constraint.is_variant()) {
 			continue;
 		}
 		GDScriptParser::DataType inferred = p_param_types[i];
 		inferred.type_source = GDScriptParser::DataType::ANNOTATED_INFERRED;
 		inferred.is_constant = false;
-		param->set_datatype(inferred);
+		param->type_constraint = inferred;
 		any_updated = true;
 	}
 
 	if (any_updated) {
-		for (int i = 0; i < p_lambda->function->parameters.size(); i++) {
+		for (uint32_t i = 0; i < p_lambda->function->parameters.size(); i++) {
 			const GDScriptParser::ParameterNode *param = p_lambda->function->parameters[i];
-			p_lambda->function->info.arguments.write[i] = param->get_datatype().to_property_info(param->identifier->name);
+			p_lambda->function->info.arguments.write[i] = param->type_constraint.to_property_info(param->identifier->name);
 		}
 
 		// If every parameter now has a hard type and the return type is declared, promote the
@@ -3011,27 +3056,27 @@ void GDScriptAnalyzer::update_lambda_parameter_types(GDScriptParser::LambdaNode 
 		// typing (e.g. `Array.map()` results) also applies to lambdas with inferred parameters.
 		GDScriptParser::FunctionNode *fn = p_lambda->function;
 		bool has_full_signature = fn->return_type != nullptr && !fn->is_vararg();
-		for (int i = 0; has_full_signature && i < fn->parameters.size(); i++) {
-			if (!fn->parameters[i]->get_datatype().is_hard_type()) {
+		for (uint32_t i = 0; has_full_signature && i < fn->parameters.size(); i++) {
+			if (!fn->parameters[i]->type_constraint.is_hard_type()) {
 				has_full_signature = false;
 			}
 		}
 		if (has_full_signature) {
-			GDScriptParser::DataType lambda_type = p_lambda->get_datatype();
+			GDScriptParser::DataType lambda_type = p_lambda->type_constraint;
 			lambda_type.method_info = fn->info;
 			lambda_type.callable_arg_types.clear();
 			lambda_type.callable_return_type.clear();
-			for (int i = 0; i < fn->parameters.size(); i++) {
-				GDScriptParser::DataType pt = fn->parameters[i]->get_datatype();
+			for (uint32_t i = 0; i < fn->parameters.size(); i++) {
+				GDScriptParser::DataType pt = fn->parameters[i]->type_constraint;
 				pt.is_constant = false;
 				lambda_type.callable_arg_types.push_back(pt);
 			}
-			GDScriptParser::DataType ret = fn->get_datatype();
+			GDScriptParser::DataType ret = fn->return_type_constraint;
 			ret.is_constant = false;
 			ret.is_coroutine = fn->is_coroutine;
 			lambda_type.callable_return_type.push_back(ret);
 			lambda_type.is_typed_callable = true;
-			p_lambda->set_datatype(lambda_type);
+			p_lambda->type_constraint = lambda_type;
 		}
 	}
 }
@@ -3066,7 +3111,7 @@ void GDScriptAnalyzer::update_lambdas_from_typed_callable(GDScriptParser::Expres
 		}
 
 		int required_count = 0;
-		for (int i = 0; i < lambda->function->parameters.size(); i++) {
+		for (uint32_t i = 0; i < lambda->function->parameters.size(); i++) {
 			if (lambda->function->parameters[i]->initializer == nullptr) {
 				required_count++;
 			}
@@ -3090,7 +3135,7 @@ void GDScriptAnalyzer::update_lambdas_from_typed_callable(GDScriptParser::Expres
 				return_type = p_callable_type.callable_return_type[0];
 			}
 			return_type.is_constant = false;
-			lambda->function->set_datatype(return_type);
+			lambda->function->return_type_constraint = return_type;
 			lambda->function->info.return_val = return_type.to_property_info(String());
 		}
 	}
@@ -3106,6 +3151,9 @@ void GDScriptAnalyzer::reduce_assignment(GDScriptParser::AssignmentNode *p_assig
 		GDScriptParser::IdentifierNode *id = static_cast<GDScriptParser::IdentifierNode *>(p_assignment->assignee);
 		if (id->source == GDScriptParser::IdentifierNode::LOCAL_VARIABLE && id->variable_source) {
 			id->variable_source->assignments++;
+			id->variable_source->usages--;
+		} else if (id->source == GDScriptParser::IdentifierNode::FUNCTION_PARAMETER && id->parameter_source) {
+			id->parameter_source->usages--;
 		}
 	}
 #endif // DEBUG_ENABLED
@@ -3125,7 +3173,7 @@ void GDScriptAnalyzer::reduce_assignment(GDScriptParser::AssignmentNode *p_assig
 			if (current_lambda && current_lambda->captures_indices.has(id->name)) {
 				bool need_warn = false;
 				if (is_subscript) {
-					const GDScriptParser::DataType &id_type = id->datatype;
+					const GDScriptParser::DataType &id_type = id->type_constraint;
 					if (id_type.is_hard_type()) {
 						switch (id_type.kind) {
 							case GDScriptParser::DataType::BUILTIN:
@@ -3155,13 +3203,13 @@ void GDScriptAnalyzer::reduce_assignment(GDScriptParser::AssignmentNode *p_assig
 		return;
 	}
 
-	GDScriptParser::DataType assignee_type = p_assignment->assignee->get_datatype();
+	GDScriptParser::DataType assignee_type = p_assignment->assignee->type_constraint;
 
 	if (assignee_type.is_constant) {
 		push_error("Cannot assign a new value to a constant.", p_assignment->assignee);
 		return;
 	} else if (p_assignment->assignee->type == GDScriptParser::Node::SUBSCRIPT && static_cast<GDScriptParser::SubscriptNode *>(p_assignment->assignee)->base->is_constant) {
-		const GDScriptParser::DataType &base_type = static_cast<GDScriptParser::SubscriptNode *>(p_assignment->assignee)->base->datatype;
+		const GDScriptParser::DataType &base_type = static_cast<GDScriptParser::SubscriptNode *>(p_assignment->assignee)->base->type_constraint;
 		if (base_type.kind != GDScriptParser::DataType::SCRIPT && base_type.kind != GDScriptParser::DataType::CLASS) { // Static variables.
 			push_error("Cannot assign a new value to a constant.", p_assignment->assignee);
 			return;
@@ -3172,7 +3220,7 @@ void GDScriptAnalyzer::reduce_assignment(GDScriptParser::AssignmentNode *p_assig
 	} else if (p_assignment->assignee->type == GDScriptParser::Node::SUBSCRIPT) {
 		GDScriptParser::SubscriptNode *sub = static_cast<GDScriptParser::SubscriptNode *>(p_assignment->assignee);
 		while (sub) {
-			const GDScriptParser::DataType &base_type = sub->base->datatype;
+			const GDScriptParser::DataType &base_type = sub->base->type_constraint;
 			if (base_type.is_hard_type() && base_type.is_read_only) {
 				if (base_type.kind == GDScriptParser::DataType::BUILTIN && !Variant::is_type_shared(base_type.builtin_type)) {
 					push_error("Cannot assign a new value to a read-only property.", p_assignment->assignee);
@@ -3203,7 +3251,7 @@ void GDScriptAnalyzer::reduce_assignment(GDScriptParser::AssignmentNode *p_assig
 		update_const_expression_builtin_type(p_assignment->assigned_value, assignee_type, "assign");
 	}
 
-	GDScriptParser::DataType assigned_value_type = p_assignment->assigned_value->get_datatype();
+	GDScriptParser::DataType assigned_value_type = p_assignment->assigned_value->type_constraint;
 
 	bool assignee_is_variant = assignee_type.is_variant();
 	bool assignee_is_hard = assignee_type.is_hard_type();
@@ -3235,7 +3283,7 @@ void GDScriptAnalyzer::reduce_assignment(GDScriptParser::AssignmentNode *p_assig
 			downgrades_assigned = !assigned_is_hard;
 		}
 	}
-	p_assignment->set_datatype(op_type);
+	p_assignment->type_constraint = op_type;
 
 	if (assignee_is_variant) {
 		if (!assignee_is_hard) {
@@ -3307,7 +3355,7 @@ void GDScriptAnalyzer::reduce_await(GDScriptParser::AwaitNode *p_await) {
 	if (p_await->to_await == nullptr) {
 		GDScriptParser::DataType await_type;
 		await_type.kind = GDScriptParser::DataType::VARIANT;
-		p_await->set_datatype(await_type);
+		p_await->type_constraint = await_type;
 		return;
 	}
 
@@ -3317,7 +3365,7 @@ void GDScriptAnalyzer::reduce_await(GDScriptParser::AwaitNode *p_await) {
 		reduce_expression(p_await->to_await);
 	}
 
-	GDScriptParser::DataType await_type = p_await->to_await->get_datatype();
+	GDScriptParser::DataType await_type = p_await->to_await->type_constraint;
 	// We cannot infer the type of the result of waiting for a signal.
 	if (await_type.is_hard_type() && await_type.kind == GDScriptParser::DataType::BUILTIN && await_type.builtin_type == Variant::SIGNAL) {
 		await_type.kind = GDScriptParser::DataType::VARIANT;
@@ -3327,10 +3375,10 @@ void GDScriptAnalyzer::reduce_await(GDScriptParser::AwaitNode *p_await) {
 		p_await->reduced_value = p_await->to_await->reduced_value;
 	}
 	await_type.is_coroutine = false;
-	p_await->set_datatype(await_type);
+	p_await->type_constraint = await_type;
 
 #ifdef DEBUG_ENABLED
-	GDScriptParser::DataType to_await_type = p_await->to_await->get_datatype();
+	GDScriptParser::DataType to_await_type = p_await->to_await->type_constraint;
 	if (!to_await_type.is_coroutine && !to_await_type.is_variant() && to_await_type.builtin_type != Variant::SIGNAL) {
 		parser->push_warning(p_await, GDScriptWarning::REDUNDANT_AWAIT);
 	}
@@ -3343,11 +3391,11 @@ void GDScriptAnalyzer::reduce_binary_op(GDScriptParser::BinaryOpNode *p_binary_o
 
 	GDScriptParser::DataType left_type;
 	if (p_binary_op->left_operand) {
-		left_type = p_binary_op->left_operand->get_datatype();
+		left_type = p_binary_op->left_operand->type_constraint;
 	}
 	GDScriptParser::DataType right_type;
 	if (p_binary_op->right_operand) {
-		right_type = p_binary_op->right_operand->get_datatype();
+		right_type = p_binary_op->right_operand->type_constraint;
 	}
 
 	if (!left_type.is_set() || !right_type.is_set()) {
@@ -3379,7 +3427,7 @@ void GDScriptAnalyzer::reduce_binary_op(GDScriptParser::BinaryOpNode *p_binary_o
 				result_type = right_type;
 			}
 		}
-		p_binary_op->set_datatype(result_type);
+		p_binary_op->type_constraint = result_type;
 		return;
 	}
 
@@ -3417,7 +3465,7 @@ void GDScriptAnalyzer::reduce_binary_op(GDScriptParser::BinaryOpNode *p_binary_o
 		} else {
 			ERR_PRINT("Parser bug: unknown binary operation.");
 		}
-		p_binary_op->set_datatype(type_from_variant(p_binary_op->reduced_value, p_binary_op));
+		p_binary_op->type_constraint = type_from_variant(p_binary_op->reduced_value, p_binary_op);
 
 		return;
 	}
@@ -3451,7 +3499,7 @@ void GDScriptAnalyzer::reduce_binary_op(GDScriptParser::BinaryOpNode *p_binary_o
 		ERR_PRINT("Parser bug: unknown binary operation.");
 	}
 
-	p_binary_op->set_datatype(result);
+	p_binary_op->type_constraint = result;
 }
 
 #ifdef SUGGEST_GODOT4_RENAMES
@@ -3513,7 +3561,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 	HashMap<int, GDScriptParser::ArrayNode *> arrays; // For array literal to potentially type when passing.
 	HashMap<int, GDScriptParser::DictionaryNode *> dictionaries; // Same, but for dictionaries.
 	HashMap<int, GDScriptParser::LambdaNode *> lambdas; // Same, but for lambda parameters.
-	for (int i = 0; i < p_call->arguments.size(); i++) {
+	for (uint32_t i = 0; i < p_call->arguments.size(); i++) {
 		reduce_expression(p_call->arguments[i]);
 		if (p_call->arguments[i]->type == GDScriptParser::Node::ARRAY) {
 			arrays[i] = static_cast<GDScriptParser::ArrayNode *>(p_call->arguments[i]);
@@ -3534,7 +3582,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 
 		if (function_name == SNAME("Object")) {
 			push_error(R"*(Invalid constructor "Object()", use "Object.new()" instead.)*", p_call);
-			p_call->set_datatype(call_type);
+			p_call->type_constraint = call_type;
 			return;
 		}
 
@@ -3547,7 +3595,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 
 			if (p_call->has_named_arguments()) {
 				push_error(vformat(R"*(Cannot use named arguments in the "%s()" constructor because constructors are overloaded.)*", Variant::get_type_name(builtin_type)), p_call);
-				p_call->set_datatype(call_type);
+				p_call->type_constraint = call_type;
 				return;
 			}
 
@@ -3559,15 +3607,15 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 					const String code = p_call->arguments[0]->reduced_value;
 					if (!Color::html_is_valid(code) && Color::find_named_color(code) == -1) {
 						push_error(vformat(R"(Invalid color code "%s".)", code), p_call->arguments[0]);
-						p_call->set_datatype(call_type);
+						p_call->type_constraint = call_type;
 						return;
 					}
 				}
 
 				// Construct here.
 				Vector<const Variant *> args;
-				for (int i = 0; i < p_call->arguments.size(); i++) {
-					args.push_back(&(p_call->arguments[i]->reduced_value));
+				for (const GDScriptParser::ExpressionNode *arg : p_call->arguments) {
+					args.push_back(&(arg->reduced_value));
 				}
 
 				Callable::CallError err;
@@ -3577,16 +3625,16 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 				switch (err.error) {
 					case Callable::CallError::CALL_ERROR_INVALID_ARGUMENT:
 						push_error(vformat(R"*(Invalid argument for "%s()" constructor: argument %d should be "%s" but is "%s".)*", Variant::get_type_name(builtin_type), err.argument + 1,
-										   Variant::get_type_name(Variant::Type(err.expected)), p_call->arguments[err.argument]->get_datatype().to_string()),
+										   Variant::get_type_name(Variant::Type(err.expected)), p_call->arguments[err.argument]->type_constraint.to_string()),
 								p_call->arguments[err.argument]);
 						break;
 					case Callable::CallError::CALL_ERROR_INVALID_METHOD: {
 						String signature = Variant::get_type_name(builtin_type) + "(";
-						for (int i = 0; i < p_call->arguments.size(); i++) {
+						for (uint32_t i = 0; i < p_call->arguments.size(); i++) {
 							if (i > 0) {
 								signature += ", ";
 							}
-							signature += p_call->arguments[i]->get_datatype().to_string();
+							signature += p_call->arguments[i]->type_constraint.to_string();
 						}
 						signature += ")";
 						push_error(vformat(R"(No constructor of "%s" matches the signature "%s".)", Variant::get_type_name(builtin_type), signature), p_call->callee);
@@ -3608,11 +3656,11 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			} else {
 				// If there's one argument, try to use copy constructor (those aren't explicitly defined).
 				if (p_call->arguments.size() == 1) {
-					GDScriptParser::DataType arg_type = p_call->arguments[0]->get_datatype();
+					GDScriptParser::DataType arg_type = p_call->arguments[0]->type_constraint;
 					if (arg_type.is_hard_type() && !arg_type.is_variant()) {
 						if (arg_type.kind == GDScriptParser::DataType::BUILTIN && arg_type.builtin_type == builtin_type) {
 							// Okay.
-							p_call->set_datatype(call_type);
+							p_call->type_constraint = call_type;
 							return;
 						}
 					} else {
@@ -3636,7 +3684,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 						}
 						parser->push_warning(p_call->arguments[0], GDScriptWarning::UNSAFE_CALL_ARGUMENT, "1", "constructor", function_name, expected_types, "Variant");
 #endif // DEBUG_ENABLED
-						p_call->set_datatype(call_type);
+						p_call->type_constraint = call_type;
 						return;
 					}
 				}
@@ -3655,9 +3703,9 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 
 					bool types_match = true;
 
-					for (int64_t i = 0; i < p_call->arguments.size(); ++i) {
-						GDScriptParser::DataType par_type = type_from_property(info.arguments[i], true);
-						GDScriptParser::DataType arg_type = p_call->arguments[i]->get_datatype();
+					for (uint32_t i = 0; i < p_call->arguments.size(); ++i) {
+						GDScriptParser::DataType par_type = type_from_property(info.arguments[i], true, p_call);
+						GDScriptParser::DataType arg_type = p_call->arguments[i]->type_constraint;
 						if (!is_type_compatible(par_type, arg_type, true)) {
 							types_match = false;
 							break;
@@ -3671,14 +3719,14 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 					}
 
 					if (types_match) {
-						for (int64_t i = 0; i < p_call->arguments.size(); ++i) {
-							GDScriptParser::DataType par_type = type_from_property(info.arguments[i], true);
+						for (uint32_t i = 0; i < p_call->arguments.size(); ++i) {
+							GDScriptParser::DataType par_type = type_from_property(info.arguments[i], true, p_call);
 							if (p_call->arguments[i]->is_constant) {
 								update_const_expression_builtin_type(p_call->arguments[i], par_type, "pass");
 							}
 #ifdef DEBUG_ENABLED
 							if (!(par_type.is_variant() && par_type.is_hard_type())) {
-								GDScriptParser::DataType arg_type = p_call->arguments[i]->get_datatype();
+								GDScriptParser::DataType arg_type = p_call->arguments[i]->type_constraint;
 								if (arg_type.is_variant() || !arg_type.is_hard_type()) {
 									mark_node_unsafe(p_call);
 									parser->push_warning(p_call->arguments[i], GDScriptWarning::UNSAFE_CALL_ARGUMENT, itos(i + 1), "constructor", function_name, par_type.to_string(), arg_type.to_string_strict());
@@ -3687,18 +3735,18 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 #endif // DEBUG_ENABLED
 						}
 						match = true;
-						call_type = type_from_property(info.return_val);
+						call_type = type_from_property(info.return_val, false, p_call);
 						break;
 					}
 				}
 
 				if (!match) {
 					String signature = Variant::get_type_name(builtin_type) + "(";
-					for (int i = 0; i < p_call->arguments.size(); i++) {
+					for (uint32_t i = 0; i < p_call->arguments.size(); i++) {
 						if (i > 0) {
 							signature += ", ";
 						}
-						signature += p_call->arguments[i]->get_datatype().to_string();
+						signature += p_call->arguments[i]->type_constraint.to_string();
 					}
 					signature += ")";
 					push_error(vformat(R"(No constructor of "%s" matches the signature "%s".)", Variant::get_type_name(builtin_type), signature), p_call);
@@ -3724,7 +3772,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			}
 #endif // DEBUG_ENABLED
 
-			p_call->set_datatype(call_type);
+			p_call->type_constraint = call_type;
 			return;
 		} else if (GDScriptUtilityFunctions::function_exists(function_name)) {
 			MethodInfo function_info = GDScriptUtilityFunctions::get_function_info(function_name);
@@ -3734,15 +3782,15 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			}
 
 			if (p_call->has_named_arguments() && !resolve_named_arguments_from_info(p_call, function_info)) {
-				p_call->set_datatype(type_from_property(function_info.return_val));
+				p_call->type_constraint = type_from_property(function_info.return_val, false, p_call);
 				return;
 			}
 
 			if (all_is_constant && !p_call->has_named_arguments() && GDScriptUtilityFunctions::is_function_constant(function_name)) {
 				// Can call on compilation.
 				Vector<const Variant *> args;
-				for (int i = 0; i < p_call->arguments.size(); i++) {
-					args.push_back(&(p_call->arguments[i]->reduced_value));
+				for (const GDScriptParser::ExpressionNode *arg : p_call->arguments) {
+					args.push_back(&(arg->reduced_value));
 				}
 
 				Variant value;
@@ -3756,7 +3804,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 						} else {
 							// Do not use `type_from_property()` for expected type, since utility functions use their own checks.
 							push_error(vformat(R"*(Invalid argument for "%s()" function: argument %d should be "%s" but is "%s".)*", function_name, err.argument + 1,
-											   Variant::get_type_name((Variant::Type)err.expected), p_call->arguments[err.argument]->get_datatype().to_string()),
+											   Variant::get_type_name((Variant::Type)err.expected), p_call->arguments[err.argument]->type_constraint.to_string()),
 									p_call->arguments[err.argument]);
 						}
 						break;
@@ -3780,7 +3828,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			} else {
 				validate_call_arg(function_info, p_call);
 			}
-			p_call->set_datatype(type_from_property(function_info.return_val));
+			p_call->type_constraint = type_from_property(function_info.return_val, false, p_call);
 			return;
 		} else if (Variant::has_utility_function(function_name)) {
 			MethodInfo function_info = info_from_utility_func(function_name);
@@ -3790,15 +3838,15 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			}
 
 			if (p_call->has_named_arguments() && !resolve_named_arguments_from_info(p_call, function_info)) {
-				p_call->set_datatype(type_from_property(function_info.return_val));
+				p_call->type_constraint = type_from_property(function_info.return_val, false, p_call);
 				return;
 			}
 
 			if (all_is_constant && !p_call->has_named_arguments() && Variant::get_utility_function_type(function_name) == Variant::UTILITY_FUNC_TYPE_MATH) {
 				// Can call on compilation.
 				Vector<const Variant *> args;
-				for (int i = 0; i < p_call->arguments.size(); i++) {
-					args.push_back(&(p_call->arguments[i]->reduced_value));
+				for (const GDScriptParser::ExpressionNode *arg : p_call->arguments) {
+					args.push_back(&(arg->reduced_value));
 				}
 
 				Variant value;
@@ -3812,7 +3860,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 						} else {
 							// Do not use `type_from_property()` for expected type, since utility functions use their own checks.
 							push_error(vformat(R"*(Invalid argument for "%s()" function: argument %d should be "%s" but is "%s".)*", function_name, err.argument + 1,
-											   Variant::get_type_name((Variant::Type)err.expected), p_call->arguments[err.argument]->get_datatype().to_string()),
+											   Variant::get_type_name((Variant::Type)err.expected), p_call->arguments[err.argument]->type_constraint.to_string()),
 									p_call->arguments[err.argument]);
 						}
 						break;
@@ -3836,7 +3884,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			} else {
 				validate_call_arg(function_info, p_call);
 			}
-			p_call->set_datatype(type_from_property(function_info.return_val));
+			p_call->type_constraint = type_from_property(function_info.return_val, false, p_call);
 			return;
 		}
 	}
@@ -3854,27 +3902,27 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			push_error("Cannot use `super()` inside a lambda.", p_call);
 		}
 	} else if (callee_type == GDScriptParser::Node::IDENTIFIER) {
-		base_type = parser->current_class->get_datatype();
+		base_type = parser->current_class->self_type;
 		base_type.is_meta_type = false;
 		is_self = true;
 	} else if (callee_type == GDScriptParser::Node::SUBSCRIPT) {
 		GDScriptParser::SubscriptNode *subscript = static_cast<GDScriptParser::SubscriptNode *>(p_call->callee);
 		if (subscript->base == nullptr) {
 			// Invalid syntax, error already set on parser.
-			p_call->set_datatype(call_type);
+			p_call->type_constraint = call_type;
 			mark_node_unsafe(p_call);
 			return;
 		}
 		if (!subscript->is_attribute) {
 			// Invalid call. Error already sent in parser.
 			// TODO: Could check if Callable here.
-			p_call->set_datatype(call_type);
+			p_call->type_constraint = call_type;
 			mark_node_unsafe(p_call);
 			return;
 		}
 		if (subscript->attribute == nullptr) {
 			// Invalid call. Error already sent in parser.
-			p_call->set_datatype(call_type);
+			p_call->type_constraint = call_type;
 			mark_node_unsafe(p_call);
 			return;
 		}
@@ -3887,7 +3935,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			base_type = make_builtin_meta_type(GDScriptParser::get_builtin_type(base_id->name));
 		} else {
 			reduce_expression(subscript->base);
-			base_type = subscript->base->get_datatype();
+			base_type = subscript->base->type_constraint;
 			is_self = subscript->base->type == GDScriptParser::Node::SELF;
 		}
 
@@ -3897,7 +3945,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 	} else {
 		// Invalid call. Error already sent in parser.
 		// TODO: Could check if Callable here too.
-		p_call->set_datatype(call_type);
+		p_call->type_constraint = call_type;
 		mark_node_unsafe(p_call);
 		return;
 	}
@@ -3914,7 +3962,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 	if (is_constructor) {
 		if (Engine::get_singleton()->has_singleton(base_type.native_type)) {
 			push_error(vformat(R"(Cannot construct native class "%s" because it is an engine singleton.)", base_type.native_type), p_call);
-			p_call->set_datatype(call_type);
+			p_call->type_constraint = call_type;
 			return;
 		}
 		if ((base_type.kind == GDScriptParser::DataType::CLASS && base_type.class_type->is_abstract) || (base_type.kind == GDScriptParser::DataType::SCRIPT && base_type.script_type.is_valid() && base_type.script_type->is_abstract())) {
@@ -3954,7 +4002,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 
 		// If the function declares a typed callable parameter, a lambda literal passed there
 		// takes its parameter types from that declared signature.
-		for (int i = 0; i < p_call->arguments.size(); i++) {
+		for (uint32_t i = 0; i < p_call->arguments.size(); i++) {
 			const int par_index = p_call->argument_position(i);
 			if (par_index < par_types.size()) {
 				update_lambdas_from_typed_callable(p_call->arguments[i], par_types.get(par_index));
@@ -3987,7 +4035,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 				if (inner->base == nullptr) {
 					return nullptr;
 				}
-				const GDScriptParser::DataType &owner_type = inner->base->get_datatype();
+				const GDScriptParser::DataType &owner_type = inner->base->type_constraint;
 				if ((owner_type.kind == GDScriptParser::DataType::CLASS || owner_type.kind == GDScriptParser::DataType::SCRIPT) && owner_type.class_type != nullptr) {
 					return owner_type.class_type;
 				}
@@ -4010,8 +4058,8 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 				if (check_class->has_member(signal_mi.name)) {
 					const GDScriptParser::ClassNode::Member &member = check_class->get_member(signal_mi.name);
 					if (member.type == GDScriptParser::ClassNode::Member::SIGNAL) {
-						for (int i = 0; i < member.signal->parameters.size(); i++) {
-							result.push_back(member.signal->parameters[i]->get_datatype());
+						for (uint32_t i = 0; i < member.signal->parameters.size(); i++) {
+							result.push_back(member.signal->parameters[i]->type_constraint);
 						}
 						return result;
 					}
@@ -4023,18 +4071,9 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 				}
 			}
 
-			// Fallback: resolve types from MethodInfo, using global class resolution
-			// to get proper CLASS DataTypes instead of lossy SCRIPT types.
+			// Fallback: resolve types from MethodInfo.
 			for (int i = 0; i < signal_mi.arguments.size(); i++) {
-				const PropertyInfo &arg = signal_mi.arguments[i];
-				if (arg.type == Variant::OBJECT && ScriptServer::is_global_class(arg.class_name)) {
-					GDScriptParser::DataType meta = make_global_class_meta_type(arg.class_name, p_call);
-					if (meta.kind != GDScriptParser::DataType::VARIANT) {
-						result.push_back(type_from_metatype(meta));
-						continue;
-					}
-				}
-				result.push_back(type_from_property(arg, true));
+				result.push_back(type_from_property(signal_mi.arguments[i], true, p_call));
 			}
 			return result;
 		};
@@ -4170,7 +4209,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 		// empty array returns the accumulator — possibly absent/null — unchanged).
 		if (base_type.kind == GDScriptParser::DataType::BUILTIN && base_type.builtin_type == Variant::ARRAY && !p_call->arguments.is_empty() &&
 				(p_call->function_name == SNAME("map") || p_call->function_name == SNAME("reduce"))) {
-			const GDScriptParser::DataType &callback_type = p_call->arguments[0]->get_datatype();
+			const GDScriptParser::DataType &callback_type = p_call->arguments[0]->type_constraint;
 			if (callback_type.is_typed_callable && !callback_type.callable_return_type.is_empty()) {
 				GDScriptParser::DataType callback_return = callback_type.callable_return_type[0];
 				const bool is_void = callback_return.kind == GDScriptParser::DataType::BUILTIN && callback_return.builtin_type == Variant::NIL;
@@ -4180,8 +4219,8 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 						call_type.set_container_element_type(0, callback_return);
 						call_type.type_source = GDScriptParser::DataType::INFERRED;
 					} else {
-						const bool hard_accum = p_call->arguments.size() >= 2 && p_call->arguments[1]->get_datatype().is_hard_type() &&
-								check_type_compatibility(callback_return, p_call->arguments[1]->get_datatype());
+						const bool hard_accum = p_call->arguments.size() >= 2 && p_call->arguments[1]->type_constraint.is_hard_type() &&
+								check_type_compatibility(callback_return, p_call->arguments[1]->type_constraint);
 						call_type = callback_return;
 						if (!hard_accum) {
 							call_type.type_source = GDScriptParser::DataType::INFERRED;
@@ -4197,7 +4236,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 		// time so the error is as instant as possible.
 		if (p_call->function_name == SNAME("Instantiate") && base_type.kind == GDScriptParser::DataType::NATIVE &&
 				base_type.native_type == SNAME("Asset") && p_call->arguments.size() == 1) {
-			const GDScriptParser::DataType arg_type = p_call->arguments[0]->get_datatype();
+			const GDScriptParser::DataType arg_type = p_call->arguments[0]->type_constraint;
 			if (arg_type.is_meta_type && (arg_type.kind == GDScriptParser::DataType::SCRIPT || arg_type.kind == GDScriptParser::DataType::CLASS)) {
 				call_type = type_from_metatype(arg_type);
 
@@ -4235,7 +4274,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			}
 			if (callee_id) {
 				reduce_identifier_from_base(callee_id, &base_type);
-				GDScriptParser::DataType callee_datatype = callee_id->get_datatype();
+				GDScriptParser::DataType callee_datatype = callee_id->type_constraint;
 				if (callee_datatype.is_set() && !callee_datatype.is_variant()) {
 					found = true;
 					if (callee_datatype.builtin_type == Variant::CALLABLE) {
@@ -4287,7 +4326,15 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 		apply_null_safe_result_type(call_type);
 	}
 
-	p_call->set_datatype(call_type);
+	// Emit an error if trying to call `self.free()`. While users can easily bypass this error, the risk is high enough to make this a hard error if we can detect it.
+	if (p_call->function_name == CoreStringName(free_) && p_call->get_callee_type() == GDScriptParser::Node::SUBSCRIPT) {
+		const GDScriptParser::SubscriptNode *subscript = static_cast<GDScriptParser::SubscriptNode *>(p_call->callee);
+		if (subscript->base && subscript->base->type == GDScriptParser::Node::SELF) {
+			push_error(R"*(Calling "self.free()" can lead to bugs and crashes. Consider using "queue_free()" instead.)*", p_call);
+		}
+	}
+
+	p_call->type_constraint = call_type;
 }
 
 bool GDScriptAnalyzer::expression_chain_has_null_safe(const GDScriptParser::ExpressionNode *p_node) {
@@ -4335,10 +4382,10 @@ void GDScriptAnalyzer::reduce_cast(GDScriptParser::CastNode *p_cast) {
 		return;
 	}
 
-	p_cast->set_datatype(cast_type);
+	p_cast->type_constraint = cast_type;
 	if (p_cast->operand->is_constant) {
 		update_const_expression_builtin_type(p_cast->operand, cast_type, "cast", true);
-		if (cast_type.is_variant() || p_cast->operand->get_datatype() == cast_type) {
+		if (cast_type.is_variant() || p_cast->operand->type_constraint == cast_type) {
 			p_cast->is_constant = true;
 			p_cast->reduced_value = p_cast->operand->reduced_value;
 		}
@@ -4354,7 +4401,7 @@ void GDScriptAnalyzer::reduce_cast(GDScriptParser::CastNode *p_cast) {
 	}
 
 	if (!cast_type.is_variant()) {
-		GDScriptParser::DataType op_type = p_cast->operand->get_datatype();
+		GDScriptParser::DataType op_type = p_cast->operand->type_constraint;
 		if (op_type.is_variant() || !op_type.is_hard_type()) {
 			mark_node_unsafe(p_cast);
 #ifdef DEBUG_ENABLED
@@ -4383,8 +4430,7 @@ void GDScriptAnalyzer::reduce_cast(GDScriptParser::CastNode *p_cast) {
 void GDScriptAnalyzer::reduce_dictionary(GDScriptParser::DictionaryNode *p_dictionary) {
 	HashMap<Variant, GDScriptParser::ExpressionNode *, HashMapHasherDefault, StringLikeVariantComparator> elements;
 
-	for (int i = 0; i < p_dictionary->elements.size(); i++) {
-		const GDScriptParser::DictionaryNode::Pair &element = p_dictionary->elements[i];
+	for (const GDScriptParser::DictionaryNode::Pair &element : p_dictionary->elements) {
 		if (p_dictionary->style == GDScriptParser::DictionaryNode::PYTHON_DICT) {
 			reduce_expression(element.key);
 		}
@@ -4406,7 +4452,7 @@ void GDScriptAnalyzer::reduce_dictionary(GDScriptParser::DictionaryNode *p_dicti
 	dict_type.builtin_type = Variant::DICTIONARY;
 	dict_type.is_constant = true;
 
-	p_dictionary->set_datatype(dict_type);
+	p_dictionary->type_constraint = dict_type;
 }
 
 void GDScriptAnalyzer::reduce_get_node(GDScriptParser::GetNodeNode *p_get_node) {
@@ -4415,13 +4461,13 @@ void GDScriptAnalyzer::reduce_get_node(GDScriptParser::GetNodeNode *p_get_node) 
 
 	if (!ClassDB::is_parent_class(parser->current_class->base_type.native_type, SNAME("Node"))) {
 		push_error(vformat(R"*(Cannot use shorthand "get_node()" notation ("%c") on a class that isn't a node.)*", p_get_node->use_dollar ? '$' : '%'), p_get_node);
-		p_get_node->set_datatype(result);
+		p_get_node->type_constraint = result;
 		return;
 	}
 
 	if (static_context) {
 		push_error(vformat(R"*(Cannot use shorthand "get_node()" notation ("%c") in a static function.)*", p_get_node->use_dollar ? '$' : '%'), p_get_node);
-		p_get_node->set_datatype(result);
+		p_get_node->type_constraint = result;
 		return;
 	}
 
@@ -4457,15 +4503,14 @@ void GDScriptAnalyzer::reduce_get_node(GDScriptParser::GetNodeNode *p_get_node) 
 		}
 	}
 
-	p_get_node->set_datatype(result);
+	p_get_node->type_constraint = result;
 }
 
-GDScriptParser::DataType GDScriptAnalyzer::make_global_class_meta_type(const StringName &p_class_name, const GDScriptParser::Node *p_source) {
+GDScriptParser::DataType GDScriptAnalyzer::make_global_class_meta_type(const StringName &p_class_name, const GDScriptParser::Node *p_source) const {
 	GDScriptParser::DataType type;
 
-	String path = ScriptServer::get_global_class_path(p_class_name);
-	String ext = path.get_extension();
-	if (ext == GDScriptLanguage::get_singleton()->get_extension()) {
+	const String path = ScriptServer::get_global_class_path(p_class_name);
+	if (path.has_extension(GDScriptLanguage::get_singleton()->get_extension())) {
 		Ref<GDScriptParserRef> ref = parser->get_depended_parser_for(path);
 		if (ref.is_null()) {
 			push_error(vformat(R"(Could not find script for class "%s".)", p_class_name), p_source);
@@ -4482,7 +4527,7 @@ GDScriptParser::DataType GDScriptAnalyzer::make_global_class_meta_type(const Str
 			return type;
 		}
 
-		return ref->get_parser()->head->get_datatype();
+		return ref->get_parser()->head->self_type;
 	} else {
 		return make_script_meta_type(ResourceLoader::load(path, "Script"));
 	}
@@ -4542,7 +4587,7 @@ Ref<GDScriptParserRef> GDScriptAnalyzer::ensure_cached_external_parser_for_class
 			}
 		}
 
-		String look_class_script_path = look_class->get_datatype().script_path;
+		String look_class_script_path = look_class->self_type.script_path;
 		if (HashMap<String, Ref<GDScriptParserRef>>::Iterator E = parser->depended_parsers.find(look_class_script_path)) {
 			parser_ref = find_cached_external_parser_for_class(p_class, E->value);
 			if (parser_ref.is_valid()) {
@@ -4590,7 +4635,7 @@ Ref<GDScriptParserRef> GDScriptAnalyzer::find_cached_external_parser_for_class(c
 		return nullptr;
 	}
 
-	String script_path = p_class->get_datatype().script_path;
+	String script_path = p_class->self_type.script_path;
 	if (HashMap<String, Ref<GDScriptParserRef>>::Iterator E = p_dependant_parser->depended_parsers.find(script_path)) {
 		if (E->value.is_valid()) {
 			// Silently ensure it's parsed.
@@ -4615,7 +4660,7 @@ Ref<GDScript> GDScriptAnalyzer::get_depended_shallow_script(const String &p_path
 void GDScriptAnalyzer::reduce_identifier_from_base_set_class(GDScriptParser::IdentifierNode *p_identifier, GDScriptParser::DataType p_identifier_datatype) {
 	ERR_FAIL_NULL(p_identifier);
 
-	p_identifier->set_datatype(p_identifier_datatype);
+	p_identifier->type_constraint = p_identifier_datatype;
 	Error err = OK;
 	Ref<GDScript> scr = get_depended_shallow_script(p_identifier_datatype.script_path, err);
 	if (err) {
@@ -4627,13 +4672,13 @@ void GDScriptAnalyzer::reduce_identifier_from_base_set_class(GDScriptParser::Ide
 }
 
 void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNode *p_identifier, GDScriptParser::DataType *p_base) {
-	if (!p_identifier->get_datatype().has_no_type()) {
+	if (!p_identifier->type_constraint.has_no_type()) {
 		return;
 	}
 
 	GDScriptParser::DataType base;
 	if (p_base == nullptr) {
-		base = type_from_metatype(parser->current_class->get_datatype());
+		base = type_from_metatype(parser->current_class->self_type);
 	} else {
 		base = *p_base;
 	}
@@ -4643,7 +4688,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 	if (base.kind == GDScriptParser::DataType::ENUM) {
 		if (base.is_meta_type) {
 			if (base.enum_values.has(name)) {
-				p_identifier->set_datatype(type_from_metatype(base));
+				p_identifier->type_constraint = type_from_metatype(base);
 				p_identifier->is_constant = true;
 				p_identifier->reduced_value = base.enum_values[name];
 				return;
@@ -4668,7 +4713,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 
 				p_identifier->is_constant = true;
 				p_identifier->reduced_value = constant_value;
-				p_identifier->set_datatype(type_from_variant(constant_value, p_identifier));
+				p_identifier->type_constraint = type_from_variant(constant_value, p_identifier);
 			}
 
 			if (!valid) {
@@ -4678,14 +4723,14 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 
 					p_identifier->is_constant = true;
 					p_identifier->reduced_value = Variant::get_enum_value(base.builtin_type, enum_name, name);
-					p_identifier->set_datatype(make_builtin_enum_type(enum_name, base.builtin_type, false));
+					p_identifier->type_constraint = make_builtin_enum_type(enum_name, base.builtin_type, false);
 				}
 			}
 
 			if (!valid && Variant::has_enum(base.builtin_type, name)) {
 				valid = true;
 
-				p_identifier->set_datatype(make_builtin_enum_type(name, base.builtin_type, true));
+				p_identifier->type_constraint = make_builtin_enum_type(name, base.builtin_type, true);
 			}
 
 			if (!valid && base.is_hard_type()) {
@@ -4713,7 +4758,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 				case Variant::DICTIONARY: {
 					GDScriptParser::DataType dummy;
 					dummy.kind = GDScriptParser::DataType::VARIANT;
-					p_identifier->set_datatype(dummy);
+					p_identifier->type_constraint = dummy;
 					return;
 				}
 				default: {
@@ -4724,12 +4769,12 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 					dummy.get_property_list(&properties);
 					for (const PropertyInfo &prop : properties) {
 						if (prop.name == name) {
-							p_identifier->set_datatype(type_from_property(prop));
+							p_identifier->type_constraint = type_from_property(prop, false, p_identifier);
 							return;
 						}
 					}
 					if (Variant::has_builtin_method(base.builtin_type, name)) {
-						p_identifier->set_datatype(make_callable_type(Variant::get_builtin_method_info(base.builtin_type, name)));
+						p_identifier->type_constraint = make_callable_type(Variant::get_builtin_method_info(base.builtin_type, name));
 						return;
 					}
 					if (base.is_hard_type()) {
@@ -4764,7 +4809,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 
 	for (GDScriptParser::ClassNode *script_class : script_classes) {
 		if (p_base == nullptr && script_class->identifier && script_class->identifier->name == name) {
-			reduce_identifier_from_base_set_class(p_identifier, script_class->get_datatype());
+			reduce_identifier_from_base_set_class(p_identifier, script_class->self_type);
 			if (script_class->outer != nullptr) {
 				p_identifier->source = GDScriptParser::IdentifierNode::MEMBER_CLASS;
 			}
@@ -4781,7 +4826,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 			GDScriptParser::ClassNode::Member member = script_class->get_member(name);
 			switch (member.type) {
 				case GDScriptParser::ClassNode::Member::CONSTANT: {
-					p_identifier->set_datatype(member.get_datatype());
+					p_identifier->type_constraint = member.get_datatype();
 					p_identifier->is_constant = true;
 					p_identifier->reduced_value = member.constant->initializer->reduced_value;
 					p_identifier->source = GDScriptParser::IdentifierNode::MEMBER_CONSTANT;
@@ -4790,7 +4835,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 				}
 
 				case GDScriptParser::ClassNode::Member::ENUM_VALUE: {
-					p_identifier->set_datatype(member.get_datatype());
+					p_identifier->type_constraint = member.get_datatype();
 					p_identifier->is_constant = true;
 					p_identifier->reduced_value = member.enum_value.value;
 					p_identifier->source = GDScriptParser::IdentifierNode::MEMBER_CONSTANT;
@@ -4798,7 +4843,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 				}
 
 				case GDScriptParser::ClassNode::Member::ENUM: {
-					p_identifier->set_datatype(member.get_datatype());
+					p_identifier->type_constraint = member.get_datatype();
 					p_identifier->is_constant = true;
 					p_identifier->reduced_value = member.m_enum->dictionary;
 					p_identifier->source = GDScriptParser::IdentifierNode::MEMBER_CONSTANT;
@@ -4807,7 +4852,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 
 				case GDScriptParser::ClassNode::Member::VARIABLE: {
 					if (is_base && (!base.is_meta_type || member.variable->is_static)) {
-						p_identifier->set_datatype(member.get_datatype());
+						p_identifier->type_constraint = member.get_datatype();
 						p_identifier->source = member.variable->is_static ? GDScriptParser::IdentifierNode::STATIC_VARIABLE : GDScriptParser::IdentifierNode::MEMBER_VARIABLE;
 						p_identifier->variable_source = member.variable;
 						member.variable->usages += 1;
@@ -4817,7 +4862,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 
 				case GDScriptParser::ClassNode::Member::SIGNAL: {
 					if (is_base && !base.is_meta_type) {
-						p_identifier->set_datatype(member.get_datatype());
+						p_identifier->type_constraint = member.get_datatype();
 						p_identifier->source = GDScriptParser::IdentifierNode::MEMBER_SIGNAL;
 						p_identifier->signal_source = member.signal;
 						member.signal->usages += 1;
@@ -4827,7 +4872,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 
 				case GDScriptParser::ClassNode::Member::FUNCTION: {
 					if (is_base && (!base.is_meta_type || member.function->is_static || is_constructor)) {
-						p_identifier->set_datatype(make_callable_type(member.function->info, member.function));
+						p_identifier->type_constraint = make_callable_type(member.function->info, member.function);
 						p_identifier->source = GDScriptParser::IdentifierNode::MEMBER_FUNCTION;
 						p_identifier->function_source = member.function;
 						p_identifier->function_source_is_static = member.function->is_static;
@@ -4867,9 +4912,9 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 				continue;
 			}
 
-			const GDScriptParser::DataType property_type = GDScriptAnalyzer::type_from_property(property_info, false, false);
+			const GDScriptParser::DataType property_type = GDScriptAnalyzer::type_from_property(property_info, false, p_identifier);
 
-			p_identifier->set_datatype(property_type);
+			p_identifier->type_constraint = property_type;
 			p_identifier->source = GDScriptParser::IdentifierNode::MEMBER_VARIABLE;
 			return;
 		}
@@ -4877,7 +4922,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 		MethodInfo method_info = script_type->get_method_info(p_identifier->name);
 
 		if (method_info.name == p_identifier->name) {
-			p_identifier->set_datatype(make_callable_type(method_info));
+			p_identifier->type_constraint = make_callable_type(method_info);
 			p_identifier->source = GDScriptParser::IdentifierNode::MEMBER_FUNCTION;
 			p_identifier->function_source_is_static = method_info.flags & METHOD_FLAG_STATIC;
 			return;
@@ -4893,7 +4938,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 
 			const GDScriptParser::DataType signal_type = make_signal_type(signal_info);
 
-			p_identifier->set_datatype(signal_type);
+			p_identifier->type_constraint = signal_type;
 			p_identifier->source = GDScriptParser::IdentifierNode::MEMBER_SIGNAL;
 			return;
 		}
@@ -4904,7 +4949,7 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 		if (constant_map.has(p_identifier->name)) {
 			Variant constant = constant_map.get(p_identifier->name);
 
-			p_identifier->set_datatype(make_builtin_meta_type(constant.get_type()));
+			p_identifier->type_constraint = make_builtin_meta_type(constant.get_type());
 			p_identifier->source = GDScriptParser::IdentifierNode::MEMBER_CONSTANT;
 			return;
 		}
@@ -4921,28 +4966,30 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 		MethodInfo method_info;
 		if (ClassDB::has_property(native, name)) {
 			StringName getter_name = ClassDB::get_property_getter(native, name);
-			MethodBind *getter = ClassDB::get_method(native, getter_name);
+			const MethodBind *getter = ClassDB::get_method(native, getter_name);
 			if (getter != nullptr) {
 				bool has_setter = ClassDB::get_property_setter(native, name) != StringName();
-				p_identifier->set_datatype(type_from_property(getter->get_return_info(), false, !has_setter));
+				GDScriptParser::DataType ptype = type_from_property(getter->get_return_info(), false, p_identifier);
+				ptype.is_read_only = !has_setter;
+				p_identifier->type_constraint = ptype;
 				p_identifier->source = GDScriptParser::IdentifierNode::INHERITED_VARIABLE;
 			}
 			return;
 		}
 		if (ClassDB::get_method_info(native, name, &method_info)) {
 			// Method is callable.
-			p_identifier->set_datatype(make_callable_type(method_info));
+			p_identifier->type_constraint = make_callable_type(method_info);
 			p_identifier->source = GDScriptParser::IdentifierNode::INHERITED_VARIABLE;
 			return;
 		}
 		if (ClassDB::get_signal(native, name, &method_info)) {
 			// Signal is a type too.
-			p_identifier->set_datatype(make_signal_type(method_info));
+			p_identifier->type_constraint = make_signal_type(method_info);
 			p_identifier->source = GDScriptParser::IdentifierNode::INHERITED_VARIABLE;
 			return;
 		}
 		if (ClassDB::has_enum(native, name)) {
-			p_identifier->set_datatype(make_native_enum_type(name, native));
+			p_identifier->type_constraint = make_native_enum_type(name, native);
 			p_identifier->source = GDScriptParser::IdentifierNode::MEMBER_CONSTANT;
 			return;
 		}
@@ -4957,9 +5004,9 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 			// Check whether this constant, which exists, belongs to an enum
 			StringName enum_name = ClassDB::get_integer_constant_enum(native, name);
 			if (enum_name != StringName()) {
-				p_identifier->set_datatype(make_native_enum_type(enum_name, native, false));
+				p_identifier->type_constraint = make_native_enum_type(enum_name, native, false);
 			} else {
-				p_identifier->set_datatype(type_from_variant(int_constant, p_identifier));
+				p_identifier->type_constraint = type_from_variant(int_constant, p_identifier);
 			}
 		}
 	}
@@ -4970,15 +5017,14 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 
 	// Check if we are inside an enum. This allows enum values to access other elements of the same enum.
 	if (current_enum) {
-		for (int i = 0; i < current_enum->values.size(); i++) {
-			const GDScriptParser::EnumNode::Value &element = current_enum->values[i];
+		for (const GDScriptParser::EnumNode::Value &element : current_enum->values) {
 			if (element.identifier->name == p_identifier->name) {
 				StringName enum_name = current_enum->identifier ? current_enum->identifier->name : UNNAMED_ENUM;
 				GDScriptParser::DataType type = make_class_enum_type(enum_name, parser->current_class, parser->script_path, false);
 				if (element.parent_enum->identifier) {
 					type.enum_type = element.parent_enum->identifier->name;
 				}
-				p_identifier->set_datatype(type);
+				p_identifier->type_constraint = type;
 
 				if (element.resolved) {
 					p_identifier->is_constant = true;
@@ -4996,12 +5042,15 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 	// If that's the case, the declaration already was solved before.
 	switch (p_identifier->source) {
 		case GDScriptParser::IdentifierNode::FUNCTION_PARAMETER:
-			p_identifier->set_datatype(p_identifier->parameter_source->get_datatype());
+			p_identifier->type_constraint = p_identifier->parameter_source->type_constraint;
 			found_source = true;
+			p_identifier->parameter_source->usages++;
 			break;
 		case GDScriptParser::IdentifierNode::LOCAL_CONSTANT:
+			p_identifier->constant_source->usages++;
+			[[fallthrough]];
 		case GDScriptParser::IdentifierNode::MEMBER_CONSTANT:
-			p_identifier->set_datatype(p_identifier->constant_source->get_datatype());
+			p_identifier->type_constraint = p_identifier->constant_source->type_constraint;
 			p_identifier->is_constant = true;
 			// TODO: Constant should have a value on the node itself.
 			p_identifier->reduced_value = p_identifier->constant_source->initializer->reduced_value;
@@ -5015,27 +5064,30 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 			break;
 		case GDScriptParser::IdentifierNode::MEMBER_VARIABLE:
 			mark_lambda_use_self();
+			[[fallthrough]];
+		case GDScriptParser::IdentifierNode::LOCAL_VARIABLE:
 			p_identifier->variable_source->usages++;
 			[[fallthrough]];
 		case GDScriptParser::IdentifierNode::STATIC_VARIABLE:
-		case GDScriptParser::IdentifierNode::LOCAL_VARIABLE:
-			p_identifier->set_datatype(p_identifier->variable_source->get_datatype());
+			p_identifier->type_constraint = p_identifier->variable_source->type_constraint;
 			found_source = true;
 #ifdef DEBUG_ENABLED
-			if (p_identifier->variable_source && p_identifier->variable_source->assignments == 0 && !(p_identifier->get_datatype().is_hard_type() && p_identifier->get_datatype().kind == GDScriptParser::DataType::BUILTIN)) {
+			if (p_identifier->variable_source && p_identifier->variable_source->assignments == 0 && !(p_identifier->type_constraint.is_hard_type() && p_identifier->type_constraint.kind == GDScriptParser::DataType::BUILTIN)) {
 				parser->push_warning(p_identifier, GDScriptWarning::UNASSIGNED_VARIABLE, p_identifier->name);
 			}
 #endif // DEBUG_ENABLED
 			break;
 		case GDScriptParser::IdentifierNode::LOCAL_ITERATOR:
-			p_identifier->set_datatype(p_identifier->bind_source->get_datatype());
+			p_identifier->type_constraint = p_identifier->bind_source->type_constraint;
 			found_source = true;
+			p_identifier->bind_source->usages++;
 			break;
 		case GDScriptParser::IdentifierNode::LOCAL_BIND: {
-			GDScriptParser::DataType result = p_identifier->bind_source->get_datatype();
+			GDScriptParser::DataType result = p_identifier->bind_source->type_constraint;
 			result.is_constant = true;
-			p_identifier->set_datatype(result);
+			p_identifier->type_constraint = result;
 			found_source = true;
+			p_identifier->bind_source->usages++;
 		} break;
 		case GDScriptParser::IdentifierNode::UNDEFINED_SOURCE:
 		case GDScriptParser::IdentifierNode::MEMBER_FUNCTION:
@@ -5054,7 +5106,7 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 
 	if (!found_source) {
 		reduce_identifier_from_base(p_identifier);
-		if (p_identifier->source != GDScriptParser::IdentifierNode::UNDEFINED_SOURCE || p_identifier->get_datatype().is_set()) {
+		if (p_identifier->source != GDScriptParser::IdentifierNode::UNDEFINED_SOURCE || p_identifier->type_constraint.is_set()) {
 			// Found.
 			found_source = true;
 		}
@@ -5136,7 +5188,7 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 	Variant::Type builtin_type = GDScriptParser::get_builtin_type(name);
 	if (builtin_type < Variant::VARIANT_MAX) {
 		if (can_be_builtin) {
-			p_identifier->set_datatype(make_builtin_meta_type(builtin_type));
+			p_identifier->type_constraint = make_builtin_meta_type(builtin_type);
 			return;
 		} else {
 			push_error(R"(Builtin type cannot be used as a name on its own.)", p_identifier);
@@ -5145,12 +5197,12 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 
 	if (class_exists(name)) {
 		p_identifier->source = GDScriptParser::IdentifierNode::NATIVE_CLASS;
-		p_identifier->set_datatype(make_native_meta_type(name));
+		p_identifier->type_constraint = make_native_meta_type(name);
 		return;
 	}
 
 	if (ScriptServer::is_global_class(name)) {
-		p_identifier->set_datatype(make_global_class_meta_type(name, p_identifier));
+		p_identifier->type_constraint = make_global_class_meta_type(name, p_identifier);
 		return;
 	}
 
@@ -5170,7 +5222,7 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 				if (single_parser.is_valid()) {
 					Error err = single_parser->raise_status(GDScriptParserRef::INHERITANCE_SOLVED);
 					if (err == OK) {
-						result = type_from_metatype(single_parser->get_parser()->head->get_datatype());
+						result = type_from_metatype(single_parser->get_parser()->head->self_type);
 					}
 				}
 			} else if (ResourceLoader::get_resource_type(autoload.path) == "PackedScene") {
@@ -5184,7 +5236,7 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 							if (single_parser.is_valid()) {
 								Error err = single_parser->raise_status(GDScriptParserRef::INHERITANCE_SOLVED);
 								if (err == OK) {
-									result = type_from_metatype(single_parser->get_parser()->head->get_datatype());
+									result = type_from_metatype(single_parser->get_parser()->head->self_type);
 								}
 							}
 						}
@@ -5192,7 +5244,7 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 				}
 			}
 			result.is_constant = true;
-			p_identifier->set_datatype(result);
+			p_identifier->type_constraint = result;
 			return;
 		}
 	}
@@ -5202,9 +5254,9 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 		StringName enum_name = CoreConstants::get_global_constant_enum(index);
 		int64_t value = CoreConstants::get_global_constant_value(index);
 		if (enum_name != StringName()) {
-			p_identifier->set_datatype(make_global_enum_type(enum_name, StringName(), false));
+			p_identifier->type_constraint = make_global_enum_type(enum_name, StringName(), false);
 		} else {
-			p_identifier->set_datatype(type_from_variant(value, p_identifier));
+			p_identifier->type_constraint = type_from_variant(value, p_identifier);
 		}
 		p_identifier->is_constant = true;
 		p_identifier->reduced_value = value;
@@ -5213,14 +5265,14 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 
 	if (GDScriptLanguage::get_singleton()->has_any_global_constant(name)) {
 		Variant constant = GDScriptLanguage::get_singleton()->get_any_global_constant(name);
-		p_identifier->set_datatype(type_from_variant(constant, p_identifier));
+		p_identifier->type_constraint = type_from_variant(constant, p_identifier);
 		p_identifier->is_constant = true;
 		p_identifier->reduced_value = constant;
 		return;
 	}
 
 	if (CoreConstants::is_global_enum(name)) {
-		p_identifier->set_datatype(make_global_enum_type(name, StringName(), true));
+		p_identifier->type_constraint = make_global_enum_type(name, StringName(), true);
 		if (!can_be_builtin) {
 			push_error(vformat(R"(Global enum "%s" cannot be used on its own.)", name), p_identifier);
 		}
@@ -5236,7 +5288,7 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 		} else {
 			method_info = Variant::get_utility_function_info(name);
 		}
-		p_identifier->set_datatype(make_callable_type(method_info));
+		p_identifier->type_constraint = make_callable_type(method_info);
 		return;
 	}
 
@@ -5247,7 +5299,7 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 		variant.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
 		variant.is_meta_type = true;
 		variant.is_pseudo_type = true;
-		p_identifier->set_datatype(variant);
+		p_identifier->type_constraint = variant;
 		return;
 	}
 
@@ -5266,7 +5318,7 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 #endif // SUGGEST_GODOT4_RENAMES
 	GDScriptParser::DataType dummy;
 	dummy.kind = GDScriptParser::DataType::VARIANT;
-	p_identifier->set_datatype(dummy); // Just so type is set to something.
+	p_identifier->type_constraint = dummy; // Just so type is set to something.
 }
 
 void GDScriptAnalyzer::reduce_lambda(GDScriptParser::LambdaNode *p_lambda) {
@@ -5275,7 +5327,7 @@ void GDScriptAnalyzer::reduce_lambda(GDScriptParser::LambdaNode *p_lambda) {
 	lambda_type.type_source = GDScriptParser::DataType::ANNOTATED_INFERRED;
 	lambda_type.kind = GDScriptParser::DataType::BUILTIN;
 	lambda_type.builtin_type = Variant::CALLABLE;
-	p_lambda->set_datatype(lambda_type);
+	p_lambda->type_constraint = lambda_type;
 
 	if (p_lambda->function == nullptr) {
 		return;
@@ -5294,23 +5346,23 @@ void GDScriptAnalyzer::reduce_lambda(GDScriptParser::LambdaNode *p_lambda) {
 	// plain Callable — the `func(...)` type syntax doesn't express variadic, so
 	// promoting them would incorrectly reject valid extra arguments at `.call()`.
 	bool has_full_signature = p_lambda->function->return_type != nullptr && !p_lambda->function->is_vararg();
-	for (int i = 0; has_full_signature && i < p_lambda->function->parameters.size(); i++) {
+	for (uint32_t i = 0; has_full_signature && i < p_lambda->function->parameters.size(); i++) {
 		if (p_lambda->function->parameters[i]->datatype_specifier == nullptr) {
 			has_full_signature = false;
 		}
 	}
 	if (has_full_signature) {
 		lambda_type.method_info = p_lambda->function->info;
-		for (int i = 0; i < p_lambda->function->parameters.size(); i++) {
-			GDScriptParser::DataType pt = p_lambda->function->parameters[i]->get_datatype();
+		for (uint32_t i = 0; i < p_lambda->function->parameters.size(); i++) {
+			GDScriptParser::DataType pt = p_lambda->function->parameters[i]->type_constraint;
 			pt.is_constant = false;
 			lambda_type.callable_arg_types.push_back(pt);
 		}
-		GDScriptParser::DataType ret = p_lambda->function->get_datatype();
+		GDScriptParser::DataType ret = p_lambda->function->return_type_constraint;
 		ret.is_constant = false;
 		lambda_type.callable_return_type.push_back(ret);
 		lambda_type.is_typed_callable = true;
-		p_lambda->set_datatype(lambda_type);
+		p_lambda->type_constraint = lambda_type;
 	}
 
 	pending_body_resolution_lambdas.push_back(p_lambda);
@@ -5320,7 +5372,7 @@ void GDScriptAnalyzer::reduce_literal(GDScriptParser::LiteralNode *p_literal) {
 	p_literal->reduced_value = p_literal->value;
 	p_literal->is_constant = true;
 
-	p_literal->set_datatype(type_from_variant(p_literal->reduced_value, p_literal));
+	p_literal->type_constraint = type_from_variant(p_literal->reduced_value, p_literal);
 }
 
 void GDScriptAnalyzer::reduce_preload(GDScriptParser::PreloadNode *p_preload) {
@@ -5335,7 +5387,7 @@ void GDScriptAnalyzer::reduce_preload(GDScriptParser::PreloadNode *p_preload) {
 		return;
 	}
 
-	if (p_preload->path->reduced_value.get_type() != Variant::STRING) {
+	if (!Variant::can_convert_strict(p_preload->path->reduced_value.get_type(), Variant::STRING)) {
 		push_error("Preloaded path must be a constant string.", p_preload->path);
 	} else {
 		p_preload->resolved_path = p_preload->path->reduced_value;
@@ -5380,17 +5432,17 @@ void GDScriptAnalyzer::reduce_preload(GDScriptParser::PreloadNode *p_preload) {
 
 	p_preload->is_constant = true;
 	p_preload->reduced_value = p_preload->resource;
-	p_preload->set_datatype(type_from_variant(p_preload->reduced_value, p_preload));
+	p_preload->type_constraint = type_from_variant(p_preload->reduced_value, p_preload);
 
 	// TODO: Not sure if this is necessary anymore.
 	// 'type_from_variant()' should call 'resolve_class_inheritance()' which would call 'ensure_cached_external_parser_for_class()'
 	// Better safe than sorry.
-	ensure_cached_external_parser_for_class(p_preload->get_datatype().class_type, nullptr, "Trying to resolve preload", p_preload);
+	ensure_cached_external_parser_for_class(p_preload->type_constraint.class_type, nullptr, "Trying to resolve preload", p_preload);
 }
 
 void GDScriptAnalyzer::reduce_self(GDScriptParser::SelfNode *p_self) {
 	p_self->is_constant = false;
-	p_self->set_datatype(type_from_metatype(parser->current_class->get_datatype()));
+	p_self->type_constraint = type_from_metatype(parser->current_class->self_type);
 	mark_lambda_use_self();
 }
 
@@ -5413,7 +5465,7 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 			return;
 		}
 
-		GDScriptParser::DataType base_type = p_subscript->base->get_datatype();
+		GDScriptParser::DataType base_type = p_subscript->base->type_constraint;
 		bool valid = false;
 
 		// If the base is a metatype, use the analyzer instead.
@@ -5428,7 +5480,7 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 					GDScriptParser::DataType base_type_meta = type_from_variant(gdscript, p_subscript);
 					// First try to reduce the attribute from the metatype.
 					reduce_identifier_from_base(p_subscript->attribute, &base_type_meta);
-					GDScriptParser::DataType attr_type = p_subscript->attribute->get_datatype();
+					GDScriptParser::DataType attr_type = p_subscript->attribute->type_constraint;
 					if (attr_type.is_set()) {
 						valid = !attr_type.is_pseudo_type || p_can_be_pseudo_type;
 						result_type = attr_type;
@@ -5437,7 +5489,7 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 					}
 					if (!valid) {
 						// If unsuccessful, reset and return to the normal route.
-						p_subscript->attribute->set_datatype(GDScriptParser::DataType());
+						p_subscript->attribute->type_constraint = GDScriptParser::DataType();
 					}
 				}
 			}
@@ -5474,7 +5526,7 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 			}
 		} else {
 			reduce_identifier_from_base(p_subscript->attribute, &base_type);
-			GDScriptParser::DataType attr_type = p_subscript->attribute->get_datatype();
+			GDScriptParser::DataType attr_type = p_subscript->attribute->type_constraint;
 			if (attr_type.is_set()) {
 				if (base_type.builtin_type == Variant::DICTIONARY && base_type.has_container_element_types()) {
 					Variant::Type key_type = base_type.get_container_element_type_or_variant(0).builtin_type;
@@ -5506,7 +5558,7 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 		}
 
 		if (!valid) {
-			GDScriptParser::DataType attr_type = p_subscript->attribute->get_datatype();
+			GDScriptParser::DataType attr_type = p_subscript->attribute->type_constraint;
 			if (!p_can_be_pseudo_type && (attr_type.is_pseudo_type || result_type.is_pseudo_type)) {
 				push_error(vformat(R"(Type "%s" in base "%s" cannot be used on its own.)", p_subscript->attribute->name, type_from_metatype(base_type).to_string()), p_subscript->attribute);
 			} else {
@@ -5534,8 +5586,8 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 				result_type = type_from_variant(value, p_subscript);
 			}
 		} else {
-			GDScriptParser::DataType base_type = p_subscript->base->get_datatype();
-			GDScriptParser::DataType index_type = p_subscript->index->get_datatype();
+			GDScriptParser::DataType base_type = p_subscript->base->type_constraint;
+			GDScriptParser::DataType index_type = p_subscript->index->type_constraint;
 
 			if (base_type.is_variant()) {
 				result_type.kind = GDScriptParser::DataType::VARIANT;
@@ -5603,32 +5655,34 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 							case Variant::DICTIONARY:
 								if (base_type.has_container_element_type(0)) {
 									GDScriptParser::DataType key_type = base_type.get_container_element_type(0);
-									switch (index_type.builtin_type) {
-										// Null value will be treated as an empty object, allow.
-										case Variant::NIL:
-											error = key_type.builtin_type != Variant::OBJECT;
-											break;
-										// Objects are parsed for validity in a similar manner to container types.
-										case Variant::OBJECT:
-											if (key_type.builtin_type == Variant::OBJECT) {
-												error = !key_type.can_reference(index_type);
-											} else {
-												error = key_type.builtin_type != Variant::NIL;
-											}
-											break;
-										// String and StringName interchangeable in this context.
-										case Variant::STRING:
-										case Variant::STRING_NAME:
-											error = key_type.builtin_type != Variant::STRING_NAME && key_type.builtin_type != Variant::STRING;
-											break;
-										// Ints are valid indices for floats, but not the other way around.
-										case Variant::INT:
-											error = key_type.builtin_type != Variant::INT && key_type.builtin_type != Variant::FLOAT;
-											break;
-										// All other cases require the types to match exactly.
-										default:
-											error = key_type.builtin_type != index_type.builtin_type;
-											break;
+									if (!key_type.is_variant() && key_type.is_hard_type()) {
+										switch (index_type.builtin_type) {
+											// Null value will be treated as an empty object, allow.
+											case Variant::NIL:
+												error = key_type.builtin_type != Variant::OBJECT;
+												break;
+											// Objects are parsed for validity in a similar manner to container types.
+											case Variant::OBJECT:
+												if (key_type.builtin_type == Variant::OBJECT) {
+													error = !key_type.can_reference(index_type);
+												} else {
+													error = key_type.builtin_type != Variant::NIL;
+												}
+												break;
+											// String and StringName interchangeable in this context.
+											case Variant::STRING:
+											case Variant::STRING_NAME:
+												error = key_type.builtin_type != Variant::STRING_NAME && key_type.builtin_type != Variant::STRING;
+												break;
+											// Ints are valid indices for floats, but not the other way around.
+											case Variant::INT:
+												error = key_type.builtin_type != Variant::INT && key_type.builtin_type != Variant::FLOAT;
+												break;
+											// All other cases require the types to match exactly.
+											default:
+												error = key_type.builtin_type != index_type.builtin_type;
+												break;
+										}
 									}
 								}
 								break;
@@ -5758,7 +5812,7 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 		apply_null_safe_result_type(result_type);
 	}
 
-	p_subscript->set_datatype(result_type);
+	p_subscript->type_constraint = result_type;
 
 #ifdef DEBUG_ENABLED
 	warn_confusable_temporary_modification(p_subscript);
@@ -5783,13 +5837,13 @@ void GDScriptAnalyzer::reduce_ternary_op(GDScriptParser::TernaryOpNode *p_ternar
 
 	GDScriptParser::DataType true_type;
 	if (p_ternary_op->true_expr) {
-		true_type = p_ternary_op->true_expr->get_datatype();
+		true_type = p_ternary_op->true_expr->type_constraint;
 	} else {
 		true_type.kind = GDScriptParser::DataType::VARIANT;
 	}
 	GDScriptParser::DataType false_type;
 	if (p_ternary_op->false_expr) {
-		false_type = p_ternary_op->false_expr->get_datatype();
+		false_type = p_ternary_op->false_expr->type_constraint;
 	} else {
 		false_type.kind = GDScriptParser::DataType::VARIANT;
 	}
@@ -5810,7 +5864,7 @@ void GDScriptAnalyzer::reduce_ternary_op(GDScriptParser::TernaryOpNode *p_ternar
 	}
 	result.type_source = true_type.is_hard_type() && false_type.is_hard_type() ? GDScriptParser::DataType::ANNOTATED_INFERRED : GDScriptParser::DataType::INFERRED;
 
-	p_ternary_op->set_datatype(result);
+	p_ternary_op->type_constraint = result;
 }
 
 void GDScriptAnalyzer::reduce_type_test(GDScriptParser::TypeTestNode *p_type_test) {
@@ -5818,14 +5872,14 @@ void GDScriptAnalyzer::reduce_type_test(GDScriptParser::TypeTestNode *p_type_tes
 	result.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
 	result.kind = GDScriptParser::DataType::BUILTIN;
 	result.builtin_type = Variant::BOOL;
-	p_type_test->set_datatype(result);
+	p_type_test->type_constraint = result;
 
 	if (!p_type_test->operand || !p_type_test->test_type) {
 		return;
 	}
 
 	reduce_expression(p_type_test->operand);
-	GDScriptParser::DataType operand_type = p_type_test->operand->get_datatype();
+	GDScriptParser::DataType operand_type = p_type_test->operand->type_constraint;
 	GDScriptParser::DataType test_type = type_from_metatype(resolve_datatype(p_type_test->test_type));
 	p_type_test->test_datatype = test_type;
 
@@ -5833,7 +5887,7 @@ void GDScriptAnalyzer::reduce_type_test(GDScriptParser::TypeTestNode *p_type_tes
 	// the `if` true branch resolve to the tested type. The parser has already
 	// registered this identifier as a PATTERN_BIND local in the true block.
 	if (p_type_test->bound_name != nullptr) {
-		p_type_test->bound_name->set_datatype(test_type);
+		p_type_test->bound_name->type_constraint = test_type;
 	}
 
 	if (!operand_type.is_set() || !test_type.is_set()) {
@@ -5869,11 +5923,11 @@ void GDScriptAnalyzer::reduce_unary_op(GDScriptParser::UnaryOpNode *p_unary_op) 
 
 	if (p_unary_op->operand == nullptr) {
 		result.kind = GDScriptParser::DataType::VARIANT;
-		p_unary_op->set_datatype(result);
+		p_unary_op->type_constraint = result;
 		return;
 	}
 
-	GDScriptParser::DataType operand_type = p_unary_op->operand->get_datatype();
+	GDScriptParser::DataType operand_type = p_unary_op->operand->type_constraint;
 
 	if (p_unary_op->operand->is_constant) {
 		p_unary_op->is_constant = true;
@@ -5893,7 +5947,7 @@ void GDScriptAnalyzer::reduce_unary_op(GDScriptParser::UnaryOpNode *p_unary_op) 
 		}
 	}
 
-	p_unary_op->set_datatype(result);
+	p_unary_op->type_constraint = result;
 }
 
 Variant GDScriptAnalyzer::make_expression_reduced_value(GDScriptParser::ExpressionNode *p_expression, bool &r_is_reduced) {
@@ -5931,10 +5985,10 @@ Variant GDScriptAnalyzer::make_expression_reduced_value(GDScriptParser::Expressi
 }
 
 Variant GDScriptAnalyzer::make_array_reduced_value(GDScriptParser::ArrayNode *p_array, bool &r_is_reduced) {
-	Array array = p_array->get_datatype().has_container_element_type(0) ? make_array_from_element_datatype(p_array->get_datatype().get_container_element_type(0)) : Array();
+	Array array = p_array->type_constraint.has_container_element_type(0) ? make_array_from_element_datatype(p_array->type_constraint.get_container_element_type(0)) : Array();
 
 	array.resize(p_array->elements.size());
-	for (int i = 0; i < p_array->elements.size(); i++) {
+	for (uint32_t i = 0; i < p_array->elements.size(); i++) {
 		GDScriptParser::ExpressionNode *element = p_array->elements[i];
 
 		bool is_element_value_reduced = false;
@@ -5953,13 +6007,11 @@ Variant GDScriptAnalyzer::make_array_reduced_value(GDScriptParser::ArrayNode *p_
 }
 
 Variant GDScriptAnalyzer::make_dictionary_reduced_value(GDScriptParser::DictionaryNode *p_dictionary, bool &r_is_reduced) {
-	Dictionary dictionary = p_dictionary->get_datatype().has_container_element_types()
-			? make_dictionary_from_element_datatype(p_dictionary->get_datatype().get_container_element_type_or_variant(0), p_dictionary->get_datatype().get_container_element_type_or_variant(1))
+	Dictionary dictionary = p_dictionary->type_constraint.has_container_element_types()
+			? make_dictionary_from_element_datatype(p_dictionary->type_constraint.get_container_element_type_or_variant(0), p_dictionary->type_constraint.get_container_element_type_or_variant(1))
 			: Dictionary();
 
-	for (int i = 0; i < p_dictionary->elements.size(); i++) {
-		const GDScriptParser::DictionaryNode::Pair &element = p_dictionary->elements[i];
-
+	for (const GDScriptParser::DictionaryNode::Pair &element : p_dictionary->elements) {
 		bool is_element_key_reduced = false;
 		Variant element_key = make_expression_reduced_value(element.key, is_element_key_reduced);
 		if (!is_element_key_reduced) {
@@ -6033,7 +6085,7 @@ Variant GDScriptAnalyzer::make_call_reduced_value(GDScriptParser::CallNode *p_ca
 		Vector<Variant> args;
 		args.resize(p_call->arguments.size());
 		const Variant **argptrs = (const Variant **)alloca(sizeof(const Variant *) * args.size());
-		for (int i = 0; i < p_call->arguments.size(); i++) {
+		for (uint32_t i = 0; i < p_call->arguments.size(); i++) {
 			bool is_arg_value_reduced = false;
 			Variant arg_value = make_expression_reduced_value(p_call->arguments[i], is_arg_value_reduced);
 			if (!is_arg_value_reduced) {
@@ -6179,7 +6231,7 @@ Variant GDScriptAnalyzer::make_type_test_reduced_value(GDScriptParser::TypeTestN
 		return Variant();
 	}
 
-	GDScriptParser::DataType test_type = type_from_metatype(p_type_test->test_type->get_datatype());
+	GDScriptParser::DataType test_type = type_from_metatype(p_type_test->test_type->resolved_type);
 	if (!test_type.is_set()) {
 		return Variant();
 	}
@@ -6274,7 +6326,7 @@ Variant GDScriptAnalyzer::make_variable_default_value(GDScriptParser::VariableNo
 			result = initializer_value;
 		}
 	} else {
-		GDScriptParser::DataType datatype = p_variable->get_datatype();
+		GDScriptParser::DataType datatype = p_variable->type_constraint;
 		if (datatype.is_hard_type()) {
 			if (datatype.kind == GDScriptParser::DataType::BUILTIN && datatype.builtin_type != Variant::OBJECT) {
 				if (datatype.builtin_type == Variant::ARRAY && datatype.has_container_element_type(0)) {
@@ -6293,6 +6345,17 @@ Variant GDScriptAnalyzer::make_variable_default_value(GDScriptParser::VariableNo
 	}
 
 	return result;
+}
+
+GDScriptParser::DataType GDScriptAnalyzer::meta_type_from_container_type(const ContainerType &p_type, const GDScriptParser::Node *p_source) {
+	if (p_type.script.is_valid()) {
+		return type_from_script(p_type.script, p_source, true);
+	} else if (p_type.class_name) {
+		return make_native_meta_type(p_type.class_name);
+	} else if (p_type.variant_type != Variant::Type::NIL) {
+		return make_builtin_meta_type(p_type.variant_type);
+	}
+	ERR_FAIL_V_MSG(GDScriptParser::DataType(), "Internal error, please report: attempted to convert an untyped ContainerType to a DataType.");
 }
 
 GDScriptParser::DataType GDScriptAnalyzer::type_from_script(const Ref<Script> &p_script, const GDScriptParser::Node *p_source, bool p_is_meta_type) {
@@ -6333,7 +6396,7 @@ GDScriptParser::DataType GDScriptAnalyzer::type_from_script(const Ref<Script> &p
 		}
 
 		result.kind = GDScriptParser::DataType::CLASS;
-		result.native_type = found->get_datatype().native_type;
+		result.native_type = found->self_type.native_type;
 		result.class_type = found;
 		result.script_path = ref->get_parser()->script_path;
 	} else {
@@ -6355,28 +6418,16 @@ GDScriptParser::DataType GDScriptAnalyzer::type_from_variant(const Variant &p_va
 
 	if (p_value.get_type() == Variant::ARRAY) {
 		const Array &array = p_value;
-		if (array.get_typed_script()) {
-			result.set_container_element_type(0, type_from_metatype(type_from_script(array.get_typed_script(), p_source, true)));
-		} else if (array.get_typed_class_name()) {
-			result.set_container_element_type(0, type_from_metatype(make_native_meta_type(array.get_typed_class_name())));
-		} else if (array.get_typed_builtin() != Variant::NIL) {
-			result.set_container_element_type(0, type_from_metatype(make_builtin_meta_type((Variant::Type)array.get_typed_builtin())));
+		if (array.is_typed()) {
+			result.set_container_element_type(0, type_from_metatype(meta_type_from_container_type(array.get_element_type(), p_source)));
 		}
 	} else if (p_value.get_type() == Variant::DICTIONARY) {
 		const Dictionary &dict = p_value;
-		if (dict.get_typed_key_script()) {
-			result.set_container_element_type(0, type_from_metatype(type_from_script(dict.get_typed_key_script(), p_source, true)));
-		} else if (dict.get_typed_key_class_name()) {
-			result.set_container_element_type(0, type_from_metatype(make_native_meta_type(dict.get_typed_key_class_name())));
-		} else if (dict.get_typed_key_builtin() != Variant::NIL) {
-			result.set_container_element_type(0, type_from_metatype(make_builtin_meta_type((Variant::Type)dict.get_typed_key_builtin())));
+		if (dict.is_typed_key()) {
+			result.set_container_element_type(0, type_from_metatype(meta_type_from_container_type(dict.get_key_type(), p_source)));
 		}
-		if (dict.get_typed_value_script()) {
-			result.set_container_element_type(1, type_from_metatype(type_from_script(dict.get_typed_value_script(), p_source, true)));
-		} else if (dict.get_typed_value_class_name()) {
-			result.set_container_element_type(1, type_from_metatype(make_native_meta_type(dict.get_typed_value_class_name())));
-		} else if (dict.get_typed_value_builtin() != Variant::NIL) {
-			result.set_container_element_type(1, type_from_metatype(make_builtin_meta_type((Variant::Type)dict.get_typed_value_builtin())));
+		if (dict.is_typed_value()) {
+			result.set_container_element_type(1, type_from_metatype(meta_type_from_container_type(dict.get_value_type(), p_source)));
 		}
 	} else if (p_value.get_type() == Variant::OBJECT) {
 		// Object is treated as a native type, not a builtin type.
@@ -6453,9 +6504,8 @@ GDScriptParser::DataType GDScriptAnalyzer::type_from_property_hint_string(const 
 	return result;
 }
 
-GDScriptParser::DataType GDScriptAnalyzer::type_from_property(const PropertyInfo &p_property, bool p_is_arg, bool p_is_readonly) const {
+GDScriptParser::DataType GDScriptAnalyzer::type_from_property(const PropertyInfo &p_property, bool p_is_arg, const GDScriptParser::Node *p_source) const {
 	GDScriptParser::DataType result;
-	result.is_read_only = p_is_readonly;
 	result.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
 	if (p_property.type == Variant::NIL && (p_is_arg || (p_property.usage & PROPERTY_USAGE_NIL_IS_VARIANT))) {
 		// Variant
@@ -6464,18 +6514,15 @@ GDScriptParser::DataType GDScriptAnalyzer::type_from_property(const PropertyInfo
 	}
 	result.builtin_type = p_property.type;
 	if (p_property.type == Variant::OBJECT) {
-		if (ScriptServer::is_global_class(p_property.class_name)) {
-			result.kind = GDScriptParser::DataType::SCRIPT;
-			result.script_path = ScriptServer::get_global_class_path(p_property.class_name);
-			result.native_type = ScriptServer::get_global_class_native_base(p_property.class_name);
-
-			Ref<Script> scr = ResourceLoader::load(ScriptServer::get_global_class_path(p_property.class_name));
-			if (scr.is_valid()) {
-				result.script_type = scr;
-			}
-		} else {
+		const StringName &class_name = p_property.class_name.is_empty() ? Object::get_class_static() : p_property.class_name;
+		if (ScriptServer::is_global_class(class_name)) {
+			result = type_from_metatype(make_global_class_meta_type(class_name, p_source));
+		} else if (class_exists(class_name)) {
 			result.kind = GDScriptParser::DataType::NATIVE;
-			result.native_type = p_property.class_name == StringName() ? "Object" : p_property.class_name;
+			result.native_type = class_name;
+		} else {
+			push_error(vformat("Parser Bug: Could not make datatype from class '%s'", class_name), nullptr);
+			result.kind = GDScriptParser::DataType::VARIANT;
 		}
 	} else {
 		result.kind = GDScriptParser::DataType::BUILTIN;
@@ -6550,7 +6597,7 @@ bool GDScriptAnalyzer::get_function_signature(GDScriptParser::Node *p_source, bo
 
 		for (const MethodInfo &E : methods) {
 			if (E.name == p_function) {
-				function_signature_from_info(E, r_return_type, r_par_types, r_default_arg_count, r_method_flags, r_par_names, r_par_defaults);
+				function_signature_from_info(E, r_return_type, r_par_types, r_default_arg_count, r_method_flags, p_source, r_par_names, r_par_defaults);
 				// Cannot use non-const methods on enums.
 				if (!r_method_flags.has_flag(METHOD_FLAG_STATIC) && was_enum && !(E.flags & METHOD_FLAG_CONST)) {
 					push_error(vformat(R"*(Cannot call non-const Dictionary function "%s()" on enum "%s".)*", p_function, p_base_type.enum_type), p_source);
@@ -6766,18 +6813,18 @@ bool GDScriptAnalyzer::get_function_signature(GDScriptParser::Node *p_source, bo
 		if (p_is_constructor || found_function->is_static) {
 			r_method_flags.set_flag(METHOD_FLAG_STATIC);
 		}
-		for (int i = 0; i < found_function->parameters.size(); i++) {
-			r_par_types.push_back(found_function->parameters[i]->get_datatype());
+		for (GDScriptParser::ParameterNode *param : found_function->parameters) {
+			r_par_types.push_back(param->type_constraint);
 			if (r_par_names != nullptr) {
-				r_par_names->push_back(found_function->parameters[i]->identifier->name);
+				r_par_names->push_back(param->identifier->name);
 			}
-			if (found_function->parameters[i]->initializer != nullptr) {
+			if (param->initializer != nullptr) {
 				r_default_arg_count++;
 				if (r_par_defaults != nullptr) {
 					ParameterDefault def;
-					if (found_function->parameters[i]->initializer->is_constant) {
+					if (param->initializer->is_constant) {
 						def.constant = true;
-						def.value = found_function->parameters[i]->initializer->reduced_value;
+						def.value = param->initializer->reduced_value;
 					}
 					r_par_defaults->push_back(def);
 				}
@@ -6786,7 +6833,7 @@ bool GDScriptAnalyzer::get_function_signature(GDScriptParser::Node *p_source, bo
 		if (found_function->is_vararg()) {
 			r_method_flags.set_flag(METHOD_FLAG_VARARG);
 		}
-		r_return_type = p_is_constructor ? p_base_type : found_function->get_datatype();
+		r_return_type = p_is_constructor ? p_base_type : found_function->return_type_constraint;
 		r_return_type.is_meta_type = false;
 		r_return_type.is_coroutine = found_function->is_coroutine;
 
@@ -6799,7 +6846,7 @@ bool GDScriptAnalyzer::get_function_signature(GDScriptParser::Node *p_source, bo
 		MethodInfo info = base_script->get_method_info(function_name);
 
 		if (!(info == MethodInfo())) {
-			return function_signature_from_info(info, r_return_type, r_par_types, r_default_arg_count, r_method_flags, r_par_names, r_par_defaults);
+			return function_signature_from_info(info, r_return_type, r_par_types, r_default_arg_count, r_method_flags, p_source, r_par_names, r_par_defaults);
 		}
 		base_script = base_script->get_base_script();
 	}
@@ -6810,7 +6857,7 @@ bool GDScriptAnalyzer::get_function_signature(GDScriptParser::Node *p_source, bo
 		StringName script_class = p_base_type.kind == GDScriptParser::DataType::SCRIPT ? p_base_type.script_type->get_class_name() : StringName(GDScript::get_class_static());
 
 		if (ClassDB::get_method_info(script_class, function_name, &info)) {
-			return function_signature_from_info(info, r_return_type, r_par_types, r_default_arg_count, r_method_flags, r_par_names, r_par_defaults);
+			return function_signature_from_info(info, r_return_type, r_par_types, r_default_arg_count, r_method_flags, p_source, r_par_names, r_par_defaults);
 		}
 	}
 
@@ -6824,12 +6871,12 @@ bool GDScriptAnalyzer::get_function_signature(GDScriptParser::Node *p_source, bo
 
 	MethodInfo info;
 	if (ClassDB::get_method_info(base_native, function_name, &info)) {
-		bool valid = function_signature_from_info(info, r_return_type, r_par_types, r_default_arg_count, r_method_flags, r_par_names, r_par_defaults);
+		bool valid = function_signature_from_info(info, r_return_type, r_par_types, r_default_arg_count, r_method_flags, p_source, r_par_names, r_par_defaults);
 		if (valid && Engine::get_singleton()->has_singleton(base_native)) {
 			r_method_flags.set_flag(METHOD_FLAG_STATIC);
 		}
 #ifdef DEBUG_ENABLED
-		MethodBind *native_method = ClassDB::get_method(base_native, function_name);
+		const MethodBind *native_method = ClassDB::get_method(base_native, function_name);
 		if (native_method && r_native_class) {
 			*r_native_class = native_method->get_instance_class();
 		}
@@ -6840,13 +6887,13 @@ bool GDScriptAnalyzer::get_function_signature(GDScriptParser::Node *p_source, bo
 	return false;
 }
 
-bool GDScriptAnalyzer::function_signature_from_info(const MethodInfo &p_info, GDScriptParser::DataType &r_return_type, List<GDScriptParser::DataType> &r_par_types, int &r_default_arg_count, BitField<MethodFlags> &r_method_flags, Vector<StringName> *r_par_names, Vector<ParameterDefault> *r_par_defaults) {
-	r_return_type = type_from_property(p_info.return_val);
+bool GDScriptAnalyzer::function_signature_from_info(const MethodInfo &p_info, GDScriptParser::DataType &r_return_type, List<GDScriptParser::DataType> &r_par_types, int &r_default_arg_count, BitField<MethodFlags> &r_method_flags, const GDScriptParser::Node *p_source, Vector<StringName> *r_par_names, Vector<ParameterDefault> *r_par_defaults) {
+	r_return_type = type_from_property(p_info.return_val, false, p_source);
 	r_default_arg_count = p_info.default_arguments.size();
 	r_method_flags = p_info.flags;
 
 	for (const PropertyInfo &E : p_info.arguments) {
-		r_par_types.push_back(type_from_property(E, true));
+		r_par_types.push_back(type_from_property(E, true, p_source));
 		if (r_par_names != nullptr) {
 			r_par_names->push_back(E.name);
 		}
@@ -6881,7 +6928,7 @@ bool GDScriptAnalyzer::resolve_named_arguments(GDScriptParser::CallNode *p_call,
 	slot_owner.fill(-1);
 	int max_slot = -1;
 
-	for (int i = 0; i < p_call->arguments.size(); i++) {
+	for (uint32_t i = 0; i < p_call->arguments.size(); i++) {
 		const StringName &name = p_call->argument_names[i];
 		int slot = i;
 		if (name != StringName()) {
@@ -6956,7 +7003,7 @@ void GDScriptAnalyzer::validate_call_arg(const MethodInfo &p_method, const GDScr
 	List<GDScriptParser::DataType> arg_types;
 
 	for (const PropertyInfo &E : p_method.arguments) {
-		arg_types.push_back(type_from_property(E, true));
+		arg_types.push_back(type_from_property(E, true, p_call));
 	}
 
 	validate_call_arg(arg_types, p_method.default_arguments.size(), (p_method.flags & METHOD_FLAG_VARARG) != 0, p_call);
@@ -6968,7 +7015,7 @@ void GDScriptAnalyzer::validate_call_arg(const List<GDScriptParser::DataType> &p
 		push_error(vformat(R"*(Too few arguments for "%s()" call. Expected at least %d but received %d.)*", p_call->function_name, p_par_types.size() - p_default_args_count, effective_arg_count), p_call);
 	}
 	if (!p_is_vararg && effective_arg_count > p_par_types.size()) {
-		const GDScriptParser::Node *overflow_node = p_call->arguments.size() > p_par_types.size() ? static_cast<const GDScriptParser::Node *>(p_call->arguments[p_par_types.size()]) : static_cast<const GDScriptParser::Node *>(p_call);
+		const GDScriptParser::Node *overflow_node = p_call->arguments.size() > (uint32_t)p_par_types.size() ? static_cast<const GDScriptParser::Node *>(p_call->arguments[p_par_types.size()]) : static_cast<const GDScriptParser::Node *>(p_call);
 		push_error(vformat(R"*(Too many arguments for "%s()" call. Expected at most %d but received %d.)*", p_call->function_name, p_par_types.size(), effective_arg_count), overflow_node);
 	}
 
@@ -6977,7 +7024,7 @@ void GDScriptAnalyzer::validate_call_arg(const List<GDScriptParser::DataType> &p
 		par_types.push_back(E);
 	}
 
-	for (int i = 0; i < p_call->arguments.size(); ++i) {
+	for (uint32_t i = 0; i < p_call->arguments.size(); ++i) {
 		const int par_index = p_call->argument_position(i);
 		if (par_index >= par_types.size()) {
 			// Already on vararg place.
@@ -6988,7 +7035,7 @@ void GDScriptAnalyzer::validate_call_arg(const List<GDScriptParser::DataType> &p
 		if (par_type.is_hard_type() && p_call->arguments[i]->is_constant) {
 			update_const_expression_builtin_type(p_call->arguments[i], par_type, "pass");
 		}
-		GDScriptParser::DataType arg_type = p_call->arguments[i]->get_datatype();
+		GDScriptParser::DataType arg_type = p_call->arguments[i]->type_constraint;
 
 		if (arg_type.is_variant() || !arg_type.is_hard_type()) {
 #ifdef DEBUG_ENABLED
@@ -7049,7 +7096,7 @@ void GDScriptAnalyzer::is_shadowing(GDScriptParser::IdentifierNode *p_identifier
 		}
 	}
 
-	const GDScriptParser::DataType current_class_type = parser->current_class->get_datatype();
+	const GDScriptParser::DataType current_class_type = parser->current_class->self_type;
 	if (p_in_local_scope) {
 		GDScriptParser::ClassNode *base_class = current_class_type.class_type;
 
@@ -7114,18 +7161,18 @@ void GDScriptAnalyzer::warn_confusable_temporary_modification(GDScriptParser::Ex
 	while (current && current->type == GDScriptParser::Node::SUBSCRIPT) {
 		GDScriptParser::SubscriptNode *subscript = static_cast<GDScriptParser::SubscriptNode *>(current);
 		GDScriptParser::ExpressionNode *base = subscript->base;
-		if (base && base->datatype.is_typed_container_type() && !base->datatype.is_meta_type) {
+		if (base && base->type_constraint.is_typed_container_type() && !base->type_constraint.is_meta_type) {
 			GDScriptParser::IdentifierNode *base_id = nullptr;
 			GDScriptParser::DataType scope_type;
 			if (base->type == GDScriptParser::Node::IDENTIFIER) {
 				base_id = static_cast<GDScriptParser::IdentifierNode *>(base);
-				scope_type = type_from_metatype(parser->current_class->datatype);
+				scope_type = type_from_metatype(parser->current_class->self_type);
 			} else if (base->type == GDScriptParser::Node::SUBSCRIPT) {
 				GDScriptParser::SubscriptNode *base_subscript = static_cast<GDScriptParser::SubscriptNode *>(base);
 				if (base_subscript->is_attribute) {
 					base_id = base_subscript->attribute;
 					if (base_subscript->base) {
-						scope_type = base_subscript->base->datatype;
+						scope_type = base_subscript->base->type_constraint;
 					}
 				}
 			}
@@ -7141,7 +7188,7 @@ void GDScriptAnalyzer::warn_confusable_temporary_modification(GDScriptParser::Ex
 							member = subscript->attribute->name;
 						}
 
-						const Variant::Type builtin_type = base->datatype.builtin_type;
+						const Variant::Type builtin_type = base->type_constraint.builtin_type;
 						if (member && Variant::has_builtin_method(builtin_type, member) && !Variant::is_builtin_method_const(builtin_type, member)) {
 							parser->push_warning(subscript, GDScriptWarning::CONFUSABLE_TEMPORARY_MODIFICATION, scope_native_type, base_id->name, member);
 						}
@@ -7461,13 +7508,18 @@ bool GDScriptAnalyzer::check_type_compatibility(const GDScriptParser::DataType &
 	return false;
 }
 
-void GDScriptAnalyzer::push_error(const String &p_message, const GDScriptParser::Node *p_origin) {
+void GDScriptAnalyzer::push_error(const String &p_message, const GDScriptParser::Node *p_origin) const {
 	mark_node_unsafe(p_origin);
 	parser->push_error(p_message, p_origin);
 }
 
-void GDScriptAnalyzer::mark_node_unsafe(const GDScriptParser::Node *p_node) {
-#ifdef DEBUG_ENABLED
+void GDScriptAnalyzer::push_error(const String &p_message, const GDScriptParser::Node *p_origin, int p_start_line, int p_start_column, int p_end_line, int p_end_column) const {
+	mark_node_unsafe(p_origin);
+	parser->push_error(p_message, p_start_line, p_start_column, p_end_line, p_end_column);
+}
+
+void GDScriptAnalyzer::mark_node_unsafe(const GDScriptParser::Node *p_node) const {
+#ifdef TOOLS_ENABLED
 	if (p_node == nullptr) {
 		return;
 	}
@@ -7475,10 +7527,10 @@ void GDScriptAnalyzer::mark_node_unsafe(const GDScriptParser::Node *p_node) {
 	for (int i = p_node->start_line; i <= p_node->end_line; i++) {
 		parser->unsafe_lines.insert(i);
 	}
-#endif // DEBUG_ENABLED
+#endif // TOOLS_ENABLED
 }
 
-void GDScriptAnalyzer::downgrade_node_type_source(GDScriptParser::Node *p_node) {
+void GDScriptAnalyzer::downgrade_node_type_source(GDScriptParser::ExpressionNode *p_node) {
 	GDScriptParser::IdentifierNode *identifier = nullptr;
 	if (p_node->type == GDScriptParser::Node::IDENTIFIER) {
 		identifier = static_cast<GDScriptParser::IdentifierNode *>(p_node);
@@ -7492,30 +7544,30 @@ void GDScriptAnalyzer::downgrade_node_type_source(GDScriptParser::Node *p_node) 
 		return;
 	}
 
-	GDScriptParser::Node *source = nullptr;
+	GDScriptParser::DataType *source_type = nullptr;
 	switch (identifier->source) {
 		case GDScriptParser::IdentifierNode::MEMBER_VARIABLE: {
-			source = identifier->variable_source;
+			source_type = &identifier->variable_source->type_constraint;
 		} break;
 		case GDScriptParser::IdentifierNode::FUNCTION_PARAMETER: {
-			source = identifier->parameter_source;
+			source_type = &identifier->parameter_source->type_constraint;
 		} break;
 		case GDScriptParser::IdentifierNode::LOCAL_VARIABLE: {
-			source = identifier->variable_source;
+			source_type = &identifier->variable_source->type_constraint;
 		} break;
 		case GDScriptParser::IdentifierNode::LOCAL_ITERATOR: {
-			source = identifier->bind_source;
+			source_type = &identifier->bind_source->type_constraint;
 		} break;
 		default:
 			break;
 	}
-	if (source == nullptr) {
+	if (source_type == nullptr) {
 		return;
 	}
 
 	GDScriptParser::DataType datatype;
 	datatype.kind = GDScriptParser::DataType::VARIANT;
-	source->set_datatype(datatype);
+	*source_type = datatype;
 }
 
 void GDScriptAnalyzer::mark_lambda_use_self() {
@@ -7543,26 +7595,26 @@ void GDScriptAnalyzer::resolve_pending_lambda_bodies() {
 
 		resolve_function_body(lambda->function, true);
 
-		int captures_amount = lambda->captures.size();
+		uint32_t captures_amount = lambda->captures.size();
 		if (captures_amount > 0) {
 			// Create space for lambda parameters.
 			// At the beginning to not mess with optional parameters.
-			int param_count = lambda->function->parameters.size();
+			int64_t param_count = lambda->function->parameters.size();
 			lambda->function->parameters.resize(param_count + captures_amount);
-			for (int i = param_count - 1; i >= 0; i--) {
-				lambda->function->parameters.write[i + captures_amount] = lambda->function->parameters[i];
+			for (int64_t i = param_count - 1; i >= 0; i--) {
+				lambda->function->parameters[i + captures_amount] = lambda->function->parameters[i];
 				lambda->function->parameters_indices[lambda->function->parameters[i]->identifier->name] = i + captures_amount;
 			}
 
 			// Add captures as extra parameters at the beginning.
-			for (int i = 0; i < lambda->captures.size(); i++) {
+			for (uint32_t i = 0; i < lambda->captures.size(); i++) {
 				GDScriptParser::IdentifierNode *capture = lambda->captures[i];
 				GDScriptParser::ParameterNode *capture_param = parser->alloc_node<GDScriptParser::ParameterNode>();
 				capture_param->identifier = capture;
 				capture_param->usages = capture->usages;
-				capture_param->set_datatype(capture->get_datatype());
+				capture_param->type_constraint = capture->type_constraint;
 
-				lambda->function->parameters.write[i] = capture_param;
+				lambda->function->parameters[i] = capture_param;
 				lambda->function->parameters_indices[capture->name] = i;
 			}
 		}
@@ -7610,16 +7662,10 @@ Error GDScriptAnalyzer::resolve_dependencies() {
 Error GDScriptAnalyzer::analyze() {
 	parser->errors.clear();
 
-	Error err = resolve_inheritance();
-	if (err) {
-		return err;
-	}
+	RETURN_IF_ERROR(resolve_inheritance());
 
 	resolve_interface();
-	err = resolve_body();
-	if (err) {
-		return err;
-	}
+	RETURN_IF_ERROR(resolve_body());
 
 	return resolve_dependencies();
 }

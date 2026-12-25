@@ -18,20 +18,22 @@ runs:
           echo "::error::clangd-tidy checker requires a compilation database to function"
           exit 1
         fi
-        files='${{ inputs.changed-files }}'
-        eval "set -- $files"
-        if [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ -z "$1" ]; }; then
-          echo "No clangd-eligible files changed; skipping."
-          echo "::endgroup::"
-          exit 0
-        fi
         echo "::endgroup::"
 
         echo "::group::Installing clangd-tidy"
         # Don't know which python we're using, so just access the global scope.
-        python -m pip install clangd clangd-tidy clang-tidy==22.1.0
+        python -m pip install clangd clangd-tidy clang-tidy==23.1.4
         echo "::endgroup::"
 
         echo "::group::Running clangd-tidy"
-        clangd-tidy "$@"
+        CHANGED_FILES='${{ inputs.changed-files }}'
+        CHANGED_FILES_LENGTH=${#CHANGED_FILES}
+        if [ "$CHANGED_FILES_LENGTH" -lt 5 ]; then
+          echo "No changed files to check."
+        elif [ "$CHANGED_FILES_LENGTH" -gt 100000 ]; then
+          # Avoid argument length limitations by using xargs to pass the file list.
+          printf '%s\n' $CHANGED_FILES | tr -d '"' | xargs clangd-tidy
+        else
+          clangd-tidy $CHANGED_FILES
+        fi
         echo "::endgroup::"

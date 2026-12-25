@@ -81,6 +81,8 @@ public:
 	bool is_window_maximized() const;
 	void set_window_maximized(bool p_maximized);
 
+	Window *get_window() const;
+
 	void restore_window(const Rect2i &p_rect, int p_screen = -1);
 	void restore_window_from_saved_position(const Rect2 p_window_rect, int p_screen, const Rect2 p_screen_rect);
 	void enable_window_on_screen(int p_screen = -1, bool p_auto_scale = false);
